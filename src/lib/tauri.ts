@@ -1,5 +1,19 @@
 import { invoke } from '@tauri-apps/api/core';
-import type { Pool, Project, Partition, PoolHealth, ScanStatus, AppSettings, DeviceInfo, VdevInfo } from './types';
+import type {
+  Pool,
+  PoolHealth,
+  ScanStatus,
+  AppSettings,
+  DeviceInfo,
+  VdevInfo,
+  DatasetNode,
+  DirEntry,
+  DirPage,
+  JobRecord,
+  JobProgress,
+  CloneCapability,
+  ConflictPolicy,
+} from './types';
 
 // Runtime type validation helpers
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -29,26 +43,119 @@ function validatePool(data: unknown): data is Pool {
   );
 }
 
-function validateProject(data: unknown): data is Project {
+function isStringOrNull(value: unknown): value is string | null {
+  return value === null || value === undefined || typeof value === 'string';
+}
+
+function isNumberOrNull(value: unknown): value is number | null {
+  return value === null || value === undefined || isNumber(value);
+}
+
+/**
+ * Validate a dataset node and, recursively, every descendant.
+ *
+ * A malformed node anywhere in the tree invalidates the whole tree rather than
+ * being silently pruned: a missing subtree would read as "those datasets are
+ * gone", which is exactly the wrong thing to tell someone about their storage.
+ */
+function validateDatasetNode(data: unknown): data is DatasetNode {
+  if (!isObject(data)) return false;
+  if (
+    !isString(data.name) ||
+    !isString(data.fullPath) ||
+    !isString(data.mountpoint) ||
+    !isNumber(data.used) ||
+    !isNumber(data.available) ||
+    !isBoolean(data.mounted) ||
+    !Array.isArray(data.children)
+  ) {
+    return false;
+  }
+  return data.children.every(validateDatasetNode);
+}
+
+function validateDirEntry(data: unknown): data is DirEntry {
   if (!isObject(data)) return false;
   return (
     isString(data.name) &&
-    isString(data.fullPath) &&
-    isString(data.mountpoint) &&
-    isNumber(data.used) &&
-    isNumber(data.available) &&
-    isNumber(data.partitionCount)
+    isNumber(data.size) &&
+    isNumber(data.mtimeMs) &&
+    isString(data.kind) &&
+    isBoolean(data.isDir) &&
+    isBoolean(data.isHidden)
   );
 }
 
-function validatePartition(data: unknown): data is Partition {
+function validateDirPage(data: unknown): data is DirPage {
+  if (!isObject(data)) return false;
+  if (!Array.isArray(data.entries) || !isNumber(data.total) || !isBoolean(data.hasMore)) {
+    return false;
+  }
+  return data.entries.every(validateDirEntry);
+}
+
+/** Also used on the `file-job-finished` payload, which is a full record. */
+export function validateJobRecord(data: unknown): data is JobRecord {
   if (!isObject(data)) return false;
   return (
-    isString(data.name) &&
-    isString(data.fullPath) &&
-    isString(data.mountpoint) &&
-    isNumber(data.used) &&
-    isNumber(data.available)
+    isString(data.id) &&
+    isString(data.kind) &&
+    isString(data.state) &&
+    isString(data.phase) &&
+    Array.isArray(data.sources) &&
+    data.sources.every(isString) &&
+    isStringOrNull(data.destDir) &&
+    isNumberOrNull(data.totalFiles) &&
+    isNumber(data.doneFiles) &&
+    isNumberOrNull(data.totalBytes) &&
+    isNumber(data.doneBytes) &&
+    isNumber(data.renamedCount) &&
+    isNumber(data.skippedCount) &&
+    isNumber(data.errorCount) &&
+    isStringOrNull(data.tier) &&
+    Array.isArray(data.errors) &&
+    isBoolean(data.sudoUsed) &&
+    isStringOrNull(data.currentPath) &&
+    // Tolerated as ABSENT: history rows written before the queue existed carry
+    // no such field, and the 24h drawer must not reject yesterday.
+    (data.queuePosition === undefined || isNumberOrNull(data.queuePosition)) &&
+    isString(data.createdAt)
+  );
+}
+
+/**
+ * Validate a `file-job-progress` payload.
+ *
+ * The denominators (`totalBytes`/`totalFiles`) are deliberately allowed to be
+ * null - that is the backend saying "nothing to divide by yet", and the UI has
+ * to be able to see the difference between that and zero.
+ */
+export function validateJobProgress(data: unknown): data is JobProgress {
+  if (!isObject(data)) return false;
+  return (
+    isString(data.jobId) &&
+    isString(data.state) &&
+    isString(data.phase) &&
+    isString(data.progressKind) &&
+    isNumber(data.doneBytes) &&
+    isNumberOrNull(data.totalBytes) &&
+    isNumber(data.doneFiles) &&
+    isNumberOrNull(data.totalFiles) &&
+    // Tolerated as ABSENT: history rows written before the queue existed carry
+    // no such field, and the 24h drawer must not reject yesterday.
+    (data.queuePosition === undefined || isNumberOrNull(data.queuePosition)) &&
+    isNumber(data.errorCount)
+  );
+}
+
+function validateCloneCapability(data: unknown): data is CloneCapability {
+  if (!isObject(data)) return false;
+  return (
+    isString(data.pool) &&
+    isBoolean(data.supported) &&
+    isStringOrNull(data.method) &&
+    isString(data.feature) &&
+    isString(data.detail)
   );
 }
 
@@ -154,71 +261,46 @@ function assertValidArray<T>(
   return result;
 }
 
-// Helper to convert snake_case to camelCase
-function toCamelCase<T>(obj: unknown): T {
-  if (Array.isArray(obj)) {
-    return obj.map((item) => toCamelCase(item)) as T;
-  }
-  if (obj !== null && typeof obj === 'object') {
-    return Object.keys(obj).reduce((acc, key) => {
-      const camelKey = key.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase());
-      (acc as Record<string, unknown>)[camelKey] = toCamelCase((obj as Record<string, unknown>)[key]);
-      return acc;
-    }, {} as Record<string, unknown>) as T;
-  }
-  return obj as T;
-}
-
-// Helper to convert camelCase to snake_case
-function toSnakeCase<T>(obj: unknown): T {
-  if (Array.isArray(obj)) {
-    return obj.map((item) => toSnakeCase(item)) as T;
-  }
-  if (obj !== null && typeof obj === 'object') {
-    return Object.keys(obj).reduce((acc, key) => {
-      const snakeKey = key.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`);
-      (acc as Record<string, unknown>)[snakeKey] = toSnakeCase((obj as Record<string, unknown>)[key]);
-      return acc;
-    }, {} as Record<string, unknown>) as T;
-  }
-  return obj as T;
-}
+// Payload structs are serialized as camelCase by the backend (`#[serde(rename_all =
+// "camelCase")]`), so no case conversion is needed in either direction. Command
+// *arguments* are converted camelCase -> snake_case by Tauri itself.
 
 // ZFS Commands
 export async function listPools(): Promise<Pool[]> {
   const result = await invoke<unknown[]>('list_pools');
-  const converted = toCamelCase<unknown[]>(result);
-  return assertValidArray(converted, validatePool, 'Pool');
+  return assertValidArray(result, validatePool, 'Pool');
 }
 
-export async function listProjects(pool: string): Promise<Project[]> {
-  const result = await invoke<unknown[]>('list_projects', { pool });
-  const converted = toCamelCase<unknown[]>(result);
-  return assertValidArray(converted, validateProject, 'Project');
-}
-
-export async function listPartitions(projectPath: string): Promise<Partition[]> {
-  const result = await invoke<unknown[]>('list_partitions', { projectPath });
-  const converted = toCamelCase<unknown[]>(result);
-  return assertValidArray(converted, validatePartition, 'Partition');
-}
-
-export async function createProject(pool: string, name: string): Promise<Project> {
-  const result = await invoke<unknown>('create_project', { pool, name });
-  const converted = toCamelCase<unknown>(result);
-  if (!validateProject(converted)) {
-    throw new Error('Invalid project data returned from backend');
+/**
+ * The whole dataset hierarchy of a pool in one backend call.
+ *
+ * One `zfs list -r` replaces the old per-project listing, per-project partition
+ * count and separate mount-status sweep - it is also where `mounted` comes from,
+ * so nothing else needs to ask.
+ *
+ * @param pool - The pool name
+ */
+export async function getDatasetTree(pool: string): Promise<DatasetNode> {
+  const result = await invoke<unknown>('get_dataset_tree', { pool });
+  if (!validateDatasetNode(result)) {
+    throw new Error('Invalid dataset tree returned from backend');
   }
-  return converted;
+  return result;
 }
 
-export async function createPartition(projectPath: string, name: string): Promise<Partition> {
-  const result = await invoke<unknown>('create_partition', { projectPath, name });
-  const converted = toCamelCase<unknown>(result);
-  if (!validatePartition(converted)) {
-    throw new Error('Invalid partition data returned from backend');
+/**
+ * Create a dataset anywhere in the hierarchy - year group, project, partition or
+ * root-level global partition are all just datasets.
+ *
+ * @param parentPath - The parent dataset (the pool itself for a top-level one)
+ * @param name - The new dataset's name (one path segment)
+ */
+export async function createDataset(parentPath: string, name: string): Promise<DatasetNode> {
+  const result = await invoke<unknown>('create_dataset', { parentPath, name });
+  if (!validateDatasetNode(result)) {
+    throw new Error('Invalid dataset data returned from backend');
   }
-  return converted;
+  return result;
 }
 
 export async function deleteDataset(datasetPath: string): Promise<void> {
@@ -238,12 +320,14 @@ export async function unmountDataset(datasetPath: string): Promise<void> {
   await invoke('unmount_dataset', { datasetPath });
 }
 
-export async function mountProjectRecursive(pool: string, project: string): Promise<void> {
-  await invoke('mount_project_recursive', { pool, project });
+/** Mount a dataset and every descendant, deepest-parent-first. */
+export async function mountRecursive(datasetPath: string): Promise<void> {
+  await invoke('mount_recursive', { datasetPath });
 }
 
-export async function unmountProjectRecursive(pool: string, project: string): Promise<void> {
-  await invoke('unmount_project_recursive', { pool, project });
+/** Unmount a dataset and every descendant, deepest-child-first. */
+export async function unmountRecursive(datasetPath: string): Promise<void> {
+  await invoke('unmount_recursive', { datasetPath });
 }
 
 export async function isDatasetMounted(datasetPath: string): Promise<boolean> {
@@ -255,18 +339,18 @@ export async function reapplyPermissions(datasetPath: string): Promise<void> {
   await invoke('reapply_permissions', { datasetPath });
 }
 
-export async function reapplyPermissionsRecursive(pool: string, project: string): Promise<void> {
-  await invoke('reapply_permissions_recursive', { pool, project });
+/** Re-apply 777 + volume hygiene to a dataset and every mounted descendant. */
+export async function reapplyPermissionsRecursive(datasetPath: string): Promise<void> {
+  await invoke('reapply_permissions_recursive', { datasetPath });
 }
 
 // Health Commands
 export async function getPoolStatus(pool: string): Promise<PoolHealth> {
   const result = await invoke<unknown>('get_pool_status', { pool });
-  const converted = toCamelCase<unknown>(result);
-  if (!validatePoolHealth(converted)) {
+  if (!validatePoolHealth(result)) {
     throw new Error('Invalid pool health data returned from backend');
   }
-  return converted;
+  return result;
 }
 
 export async function triggerScrub(pool: string): Promise<void> {
@@ -276,12 +360,11 @@ export async function triggerScrub(pool: string): Promise<void> {
 export async function getScrubStatus(pool: string): Promise<ScanStatus | null> {
   const result = await invoke<unknown | null>('get_scrub_status', { pool });
   if (!result) return null;
-  const converted = toCamelCase<unknown>(result);
-  if (!validateScanStatus(converted)) {
-    console.warn('Invalid scan status data returned from backend:', converted);
+  if (!validateScanStatus(result)) {
+    console.warn('Invalid scan status data returned from backend:', result);
     return null;
   }
-  return converted;
+  return result;
 }
 
 // Keychain Commands
@@ -330,29 +413,14 @@ export async function isLaunchAtStartupEnabled(): Promise<boolean> {
 // Settings Commands
 export async function getSettings(): Promise<AppSettings> {
   const result = await invoke<unknown>('get_settings');
-  const converted = toCamelCase<unknown>(result);
-  if (!validateAppSettings(converted)) {
+  if (!validateAppSettings(result)) {
     throw new Error('Invalid settings data returned from backend');
   }
-  return converted;
+  return result;
 }
 
 export async function saveSettings(settings: AppSettings): Promise<void> {
-  const snakeSettings = toSnakeCase(settings);
-  await invoke('save_settings', { newSettings: snakeSettings });
-}
-
-// Database history commands
-export async function addRecentProject(poolName: string, projectName: string): Promise<void> {
-  await invoke('add_recent_project', { poolName, projectName });
-}
-
-export async function getRecentProjects(limit: number = 10): Promise<Array<[string, string]>> {
-  return invoke<Array<[string, string]>>('get_recent_projects', { limit });
-}
-
-export async function logMountAction(datasetPath: string, action: 'mount' | 'unmount'): Promise<void> {
-  await invoke('log_mount_action', { datasetPath, action });
+  await invoke('save_settings', { newSettings: settings });
 }
 
 // Pinned projects
@@ -368,26 +436,25 @@ export async function getPinnedProjects(): Promise<string[]> {
   return invoke<string[]>('get_pinned_projects');
 }
 
-export async function isProjectPinned(projectPath: string): Promise<boolean> {
-  return invoke<boolean>('is_project_pinned', { projectPath });
-}
-
 // Project icons - Uploads image, converts to .icns, and applies as Finder folder icon
 // Returns base64 PNG of the icon for display in the app
 
 /**
  * Upload an image and set it as the project's folder icon in Finder
+ *
+ * The folders the icon is written to are derived from ZFS in the backend (the project
+ * mountpoint plus its partitions); they are deliberately not passed from here, since
+ * the backend applies them with sudo.
+ *
  * @param projectPath - The ZFS dataset path (e.g., "pool/project")
- * @param folderMountpoints - Array of folder paths where the icon should be applied (project + partitions)
  * @param imageBase64 - Base64-encoded image data (PNG or JPEG)
  * @returns Base64-encoded PNG of the processed icon for display
  */
 export async function uploadProjectIcon(
   projectPath: string,
-  folderMountpoints: string[],
   imageBase64: string
 ): Promise<string> {
-  return invoke<string>('upload_project_icon', { projectPath, folderMountpoints, imageBase64 });
+  return invoke<string>('upload_project_icon', { projectPath, imageBase64 });
 }
 
 /**
@@ -400,42 +467,12 @@ export async function getProjectIcon(projectPath: string): Promise<string | null
 }
 
 /**
- * Get the file path to the .icns icon file
- * @param projectPath - The ZFS dataset path
- * @returns Path to .icns file or null if no icon set
- */
-export async function getProjectIconPath(projectPath: string): Promise<string | null> {
-  return invoke<string | null>('get_project_icon_path', { projectPath });
-}
-
-/**
- * Get all project icons (projectPath -> iconFilePath)
- */
-export async function getAllProjectIcons(): Promise<Map<string, string>> {
-  const result = await invoke<Array<[string, string]>>('get_all_project_icons');
-  const map = new Map<string, string>();
-  for (const [path, iconPath] of result) {
-    map.set(path, iconPath);
-  }
-  return map;
-}
-
-/**
  * Remove the project icon from the database and Finder folders
+ * (target folders are derived from ZFS in the backend)
  * @param projectPath - The ZFS dataset path
- * @param folderMountpoints - Array of folder paths to remove the icon from (project + partitions)
  */
-export async function removeProjectIcon(projectPath: string, folderMountpoints: string[]): Promise<void> {
-  await invoke('remove_project_icon', { projectPath, folderMountpoints });
-}
-
-/**
- * Reapply the stored icon to the Finder folders (useful after remounting)
- * @param projectPath - The ZFS dataset path
- * @param folderMountpoints - Array of folder paths to apply the icon to (project + partitions)
- */
-export async function reapplyFolderIcon(projectPath: string, folderMountpoints: string[]): Promise<void> {
-  await invoke('reapply_folder_icon', { projectPath, folderMountpoints });
+export async function removeProjectIcon(projectPath: string): Promise<void> {
+  await invoke('remove_project_icon', { projectPath });
 }
 
 // Project path update (for rename operations)
@@ -545,9 +582,210 @@ function validateRestoreResult(data: unknown): data is RestoreResult {
  */
 export async function restorePoolState(poolName: string): Promise<RestoreResult> {
   const result = await invoke<unknown>('restore_pool_state', { poolName });
-  const converted = toCamelCase<unknown>(result);
-  if (!validateRestoreResult(converted)) {
+  if (!validateRestoreResult(result)) {
     throw new Error('Invalid restore result data returned from backend');
   }
-  return converted;
+  return result;
+}
+
+// Volume hygiene (Spotlight exclusion + Finder trash) and Empty Trash
+//
+// Like the icon commands, these never take a filesystem path: the backend derives every
+// mountpoint it touches from `zfs list`, because it applies them with sudo.
+
+/** Trash held by one mounted dataset. */
+export interface TrashEntry {
+  datasetPath: string;
+  mountpoint: string;
+  bytes: number;
+}
+
+/** Finder trash across every mounted dataset of a pool. */
+export interface TrashUsage {
+  totalBytes: number;
+  entries: TrashEntry[];
+}
+
+/** Event carrying batched job progress. Jobs are identified by `jobId`. */
+export const FILE_JOB_PROGRESS_EVENT = 'file-job-progress';
+
+/** Event carrying the full final `JobRecord` of a job that just ended. */
+export const FILE_JOB_FINISHED_EVENT = 'file-job-finished';
+
+/** Event carrying the parent directories a job touched, so panes can refresh. */
+export const FS_CHANGED_EVENT = 'fs-changed';
+
+/** Job states that mean the job will not report again. */
+export const TERMINAL_JOB_STATES = ['completed', 'completedWithErrors', 'failed', 'cancelled'];
+
+function validateTrashEntry(data: unknown): data is TrashEntry {
+  if (!isObject(data)) return false;
+  return isString(data.datasetPath) && isString(data.mountpoint) && isNumber(data.bytes);
+}
+
+function validateTrashUsage(data: unknown): data is TrashUsage {
+  if (!isObject(data)) return false;
+  if (!isNumber(data.totalBytes) || !Array.isArray(data.entries)) return false;
+  return data.entries.every(validateTrashEntry);
+}
+
+/** Payload of the `fs-changed` event: the parent directories a job touched. */
+export function validateFsChanged(data: unknown): data is { paths: string[] } {
+  if (!isObject(data) || !Array.isArray(data.paths)) return false;
+  return data.paths.every(isString);
+}
+
+/**
+ * Re-apply volume hygiene to every mounted dataset of a pool and prune database rows
+ * for datasets that no longer exist
+ * @param pool - The pool name
+ * @returns Number of mountpoints treated
+ */
+export async function reconcilePoolHygiene(pool: string): Promise<number> {
+  const result = await invoke<unknown>('reconcile_pool_hygiene', { pool });
+  if (!isNumber(result)) {
+    throw new Error('Invalid hygiene result returned from backend');
+  }
+  return result;
+}
+
+/**
+ * How much Finder trash every mounted dataset of a pool is holding
+ * @param pool - The pool name
+ */
+export async function getTrashUsage(pool: string): Promise<TrashUsage> {
+  const result = await invoke<unknown>('get_trash_usage', { pool });
+  if (!validateTrashUsage(result)) {
+    throw new Error('Invalid trash usage data returned from backend');
+  }
+  return result;
+}
+
+/**
+ * Empty the Finder trash of every mounted dataset of a pool, as a background job
+ * @param pool - The pool name
+ * @returns The job id, which `file-job-progress` events are tagged with
+ */
+export async function emptyTrash(pool: string): Promise<string> {
+  const result = await invoke<unknown>('empty_trash', { pool });
+  if (!isObject(result) || !isString(result.jobId)) {
+    throw new Error('Invalid job data returned from backend');
+  }
+  return result.jobId;
+}
+
+// File browser
+//
+// Unlike the dataset commands, these DO take filesystem paths - but every one of
+// them is resolved backend-side against the ZFS mount table before it reaches the
+// filesystem, so a path outside a mounted dataset is rejected there, not here.
+
+/**
+ * One page of a directory listing, name-sorted.
+ *
+ * A render directory can hold hundreds of thousands of frames, so listings are
+ * paginated; `total` is the real entry count regardless of the page size.
+ *
+ * @param path - Absolute path inside a mounted dataset
+ * @param options - Paging and whether dotfiles are included
+ */
+export async function listDirectory(
+  path: string,
+  options: { offset?: number; limit?: number; includeHidden?: boolean } = {}
+): Promise<DirPage> {
+  const result = await invoke<unknown>('list_directory', {
+    path,
+    offset: options.offset,
+    limit: options.limit,
+    includeHidden: options.includeHidden,
+  });
+  if (!validateDirPage(result)) {
+    throw new Error('Invalid directory listing returned from backend');
+  }
+  return result;
+}
+
+/**
+ * Create a folder inside an existing, mounted directory
+ * @returns The absolute path of the new folder
+ */
+export async function createDirectory(parentPath: string, name: string): Promise<string> {
+  return invoke<string>('create_directory', { parentPath, name });
+}
+
+/**
+ * Rename a file or folder in place
+ * @returns The absolute path it now has
+ */
+export async function renameEntry(path: string, newName: string): Promise<string> {
+  return invoke<string>('rename_entry', { path, newName });
+}
+
+/**
+ * Whether moves between this pool's datasets can be instant (block cloning).
+ *
+ * The probe is empirical and cached backend-side; pass `refresh` to force it.
+ */
+export async function getCloneCapability(
+  pool: string,
+  refresh: boolean = false
+): Promise<CloneCapability> {
+  const result = await invoke<unknown>('get_clone_capability', { pool, refresh });
+  if (!validateCloneCapability(result)) {
+    throw new Error('Invalid clone capability returned from backend');
+  }
+  return result;
+}
+
+/**
+ * Queue a move of `sources` into `destDir` as a background job
+ * @returns The job id, which `file-job-progress` events are tagged with
+ */
+export async function enqueueMoveJob(
+  sources: string[],
+  destDir: string,
+  conflictPolicy?: ConflictPolicy
+): Promise<string> {
+  const result = await invoke<unknown>('enqueue_move_job', { sources, destDir, conflictPolicy });
+  if (!isObject(result) || !isString(result.jobId)) {
+    throw new Error('Invalid job data returned from backend');
+  }
+  return result.jobId;
+}
+
+/**
+ * Queue a permanent delete of `paths` as a background job
+ * @returns The job id
+ */
+export async function enqueueDeleteJob(paths: string[]): Promise<string> {
+  const result = await invoke<unknown>('enqueue_delete_job', { paths });
+  if (!isObject(result) || !isString(result.jobId)) {
+    throw new Error('Invalid job data returned from backend');
+  }
+  return result.jobId;
+}
+
+/**
+ * Live jobs plus recent history, newest first
+ * @param sinceHours - How far back the history reaches (default 24)
+ */
+export async function listJobs(sinceHours?: number): Promise<JobRecord[]> {
+  const result = await invoke<unknown[]>('list_jobs', { sinceHours });
+  return assertValidArray(result, validateJobRecord, 'JobRecord');
+}
+
+export async function getJob(jobId: string): Promise<JobRecord> {
+  const result = await invoke<unknown>('get_job', { jobId });
+  if (!validateJobRecord(result)) {
+    throw new Error('Invalid job data returned from backend');
+  }
+  return result;
+}
+
+/**
+ * Ask a running job to stop. Cancellation is cooperative: workers check between
+ * files and between copy chunks, so nothing is left half-written.
+ */
+export async function cancelJob(jobId: string): Promise<void> {
+  await invoke('cancel_job', { jobId });
 }

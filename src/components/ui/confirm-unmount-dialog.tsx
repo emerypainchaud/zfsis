@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, type CSSProperties } from 'react';
 import {
   Dialog,
   DialogContent,
@@ -16,7 +16,8 @@ interface ConfirmUnmountDialogProps {
   onOpenChange: (open: boolean) => void;
   onConfirm: () => Promise<void>;
   itemName: string;
-  itemType: 'project' | 'partition';
+  /** What is being unmounted, for the copy. */
+  itemType?: string;
 }
 
 export function ConfirmUnmountDialog({
@@ -24,7 +25,7 @@ export function ConfirmUnmountDialog({
   onOpenChange,
   onConfirm,
   itemName,
-  itemType,
+  itemType = 'dataset',
 }: ConfirmUnmountDialogProps) {
   const [isUnmounting, setIsUnmounting] = useState(false);
 
@@ -46,7 +47,8 @@ export function ConfirmUnmountDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md">
+      {/* Amber lid — pigeon's `.modal.accent-amber`: disruptive, reversible. */}
+      <DialogContent style={{ '--modal-accent': 'hsl(var(--warning))' } as CSSProperties}>
         <DialogHeader>
           <DialogTitle>Unmount {itemType}?</DialogTitle>
           <DialogDescription>
@@ -64,11 +66,9 @@ export function ConfirmUnmountDialog({
                 <li>Save all open projects in Avid Media Composer</li>
                 <li>Ensure no files are being copied or processed</li>
               </ul>
-              {itemType === 'project' && (
-                <p className="mt-2 font-medium">
-                  This will unmount all partitions within this project.
-                </p>
-              )}
+              <p className="mt-2 font-medium">
+                Every dataset nested under it is unmounted as well.
+              </p>
             </AlertDescription>
           </Alert>
         </div>

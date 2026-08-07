@@ -1,9 +1,8 @@
 use lazy_static::lazy_static;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::process::Command;
 
-use crate::commands::zfs::{run_zpool_command, validate_pool_name, ZPOOL_BIN};
+use crate::commands::zfs::{run_sudo_command, run_zpool_command, validate_pool_name, ZPOOL_BIN};
 use crate::error::{AppError, Result};
 
 // Pre-compiled regex patterns for performance
@@ -15,6 +14,7 @@ lazy_static! {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DeviceInfo {
     pub name: String,
     pub state: String, // ONLINE, DEGRADED, FAULTED, OFFLINE, UNAVAIL, REMOVED
@@ -24,6 +24,7 @@ pub struct DeviceInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct VdevInfo {
     pub name: String,
     pub vdev_type: String, // mirror, raidz1, raidz2, raidz3, stripe, log, cache, spare
@@ -35,6 +36,7 @@ pub struct VdevInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PoolHealth {
     pub state: String,
     pub scan_status: Option<ScanStatus>,
@@ -47,6 +49,7 @@ pub struct PoolHealth {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ScanStatus {
     pub scan_type: String, // "scrub" or "resilver"
     pub in_progress: bool,
@@ -205,31 +208,29 @@ fn extract_completion_date(text: &str) -> Option<String> {
         .map(|m| m.as_str().to_string())
 }
 
+/// Sum READ/WRITE/CKSUM error counts across the pool's leaf devices.
+///
+/// `zpool status` repeats the same errors at every level of the config section
+/// (pool row, vdev row, leaf device rows), so naively summing all rows counts each
+/// error roughly three times. Counting only leaf devices gives the true total.
 fn parse_error_counts(output: &str) -> (u64, u64, u64) {
     let mut total_read = 0u64;
     let mut total_write = 0u64;
     let mut total_cksum = 0u64;
 
-    // Skip header lines and parse device lines
-    for line in output.lines() {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-
-        // Device lines typically have: NAME STATE READ WRITE CKSUM
-        if parts.len() >= 5 {
-            // Check if this looks like a device line (STATE is usually ONLINE/DEGRADED/etc)
-            let state = parts.get(1).unwrap_or(&"");
-            if ["ONLINE", "DEGRADED", "FAULTED", "OFFLINE", "UNAVAIL", "REMOVED"]
-                .contains(state)
-            {
-                if let Ok(read) = parts.get(2).unwrap_or(&"0").parse::<u64>() {
-                    total_read += read;
-                }
-                if let Ok(write) = parts.get(3).unwrap_or(&"0").parse::<u64>() {
-                    total_write += write;
-                }
-                if let Ok(cksum) = parts.get(4).unwrap_or(&"0").parse::<u64>() {
-                    total_cksum += cksum;
-                }
+    // Reuse the topology parser, which already classifies pool/vdev/leaf rows
+    for vdev in parse_device_topology(output) {
+        if vdev.devices.is_empty() {
+            // A vdev with no children is itself a leaf (e.g. a single-disk stripe,
+            // log, cache or spare device)
+            total_read += vdev.read_errors;
+            total_write += vdev.write_errors;
+            total_cksum += vdev.checksum_errors;
+        } else {
+            for device in &vdev.devices {
+                total_read += device.read_errors;
+                total_write += device.write_errors;
+                total_cksum += device.checksum_errors;
             }
         }
     }
@@ -406,44 +407,18 @@ fn detect_vdev_type(name: &str) -> &'static str {
 #[tauri::command]
 pub async fn trigger_scrub(pool: String) -> Result<()> {
     use crate::commands::keychain::get_password;
-    use std::io::Write;
-    use std::process::Stdio;
 
     // Validate pool name to prevent command injection
     validate_pool_name(&pool)?;
 
     let password = get_password()?;
 
-    let mut child = Command::new("/usr/bin/sudo")
-        .args(["-S", ZPOOL_BIN, "scrub", &pool])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| AppError::ZfsCommand(e.to_string()))?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        if let Err(e) = writeln!(stdin, "{}", &*password) {
-            // Kill the child process to prevent zombie processes
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(AppError::ZfsCommand(format!("Failed to write to stdin: {e}")));
-        }
-    }
-
-    let output = child
-        .wait_with_output()
-        .map_err(|e| AppError::ZfsCommand(e.to_string()))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    match run_sudo_command(&password, ZPOOL_BIN, &["scrub", &pool]) {
+        Ok(_) => Ok(()),
         // Ignore "already in progress" error
-        if !stderr.contains("already in progress") {
-            return Err(AppError::ZfsCommand(stderr.to_string()));
-        }
+        Err(AppError::ZfsCommand(stderr)) if stderr.contains("already in progress") => Ok(()),
+        Err(e) => Err(e),
     }
-
-    Ok(())
 }
 
 #[tauri::command]
@@ -453,4 +428,148 @@ pub fn get_scrub_status(pool: String) -> Result<Option<ScanStatus>> {
 
     let status_output = run_zpool_command(&["status", "-p", &pool])?;
     Ok(parse_scan_status(&status_output))
+}
+
+// ==================== Unit Tests ====================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Multi-level `zpool status` output: the pool row and the vdev rows repeat the
+    /// error counts of their children, so only leaf devices may be summed.
+    const MULTI_LEVEL_STATUS: &str = concat!(
+        "  pool: tank\n",
+        " state: DEGRADED\n",
+        "status: One or more devices has experienced an unrecoverable error.\n",
+        "  scan: scrub repaired 0 in 0h12m with 0 errors on Sun Aug  3 03:12:01 2025\n",
+        "config:\n",
+        "\n",
+        "\tNAME         STATE     READ WRITE CKSUM\n",
+        "\ttank         DEGRADED     6     4     2\n",
+        "\t  mirror-0   DEGRADED     6     4     2\n",
+        "\t    disk0    ONLINE       2     1     0\n",
+        "\t    disk1    DEGRADED     4     3     2\n",
+        "\t  mirror-1   ONLINE       0     0     0\n",
+        "\t    disk2    ONLINE       0     0     0\n",
+        "\t    disk3    ONLINE       0     0     0\n",
+        "\n",
+        "errors: No known data errors\n",
+    );
+
+    /// Single stripe device: the pool row mirrors the device row.
+    const SINGLE_DEVICE_STATUS: &str = concat!(
+        "  pool: tank\n",
+        " state: ONLINE\n",
+        "  scan: none requested\n",
+        "config:\n",
+        "\n",
+        "\tNAME      STATE     READ WRITE CKSUM\n",
+        "\ttank      ONLINE       3     0     1\n",
+        "\t  disk0   ONLINE       3     0     1\n",
+        "\n",
+        "errors: No known data errors\n",
+    );
+
+    /// raidz pool with log and cache sections, which must not be counted twice either.
+    const RAIDZ_WITH_AUX_STATUS: &str = concat!(
+        "  pool: tank\n",
+        " state: ONLINE\n",
+        "  scan: none requested\n",
+        "config:\n",
+        "\n",
+        "\tNAME          STATE     READ WRITE CKSUM\n",
+        "\ttank          ONLINE       5     0     3\n",
+        "\t  raidz2-0    ONLINE       5     0     3\n",
+        "\t    disk0     ONLINE       5     0     0\n",
+        "\t    disk1     ONLINE       0     0     3\n",
+        "\t    disk2     ONLINE       0     0     0\n",
+        "\t    disk3     ONLINE       0     0     0\n",
+        "\tlogs\n",
+        "\t  logdisk0    ONLINE       0     0     0\n",
+        "\tcache\n",
+        "\t  cachedisk0  ONLINE       1     0     0\n",
+        "\n",
+        "errors: No known data errors\n",
+    );
+
+    #[test]
+    fn test_parse_error_counts_no_triple_counting() {
+        // Leaf devices only: read 2+4, write 1+3, cksum 0+2.
+        // Summing every row would yield (18, 12, 6) - three times too many.
+        assert_eq!(parse_error_counts(MULTI_LEVEL_STATUS), (6, 4, 2));
+    }
+
+    #[test]
+    fn test_parse_error_counts_single_device_not_doubled() {
+        assert_eq!(parse_error_counts(SINGLE_DEVICE_STATUS), (3, 0, 1));
+    }
+
+    #[test]
+    fn test_parse_error_counts_raidz_with_log_and_cache() {
+        // raidz leaves: read 5, cksum 3; cache device contributes 1 read
+        assert_eq!(parse_error_counts(RAIDZ_WITH_AUX_STATUS), (6, 0, 3));
+    }
+
+    #[test]
+    fn test_parse_error_counts_clean_pool() {
+        let clean = concat!(
+            "  pool: tank\n",
+            " state: ONLINE\n",
+            "  scan: none requested\n",
+            "config:\n",
+            "\n",
+            "\tNAME         STATE     READ WRITE CKSUM\n",
+            "\ttank         ONLINE       0     0     0\n",
+            "\t  mirror-0   ONLINE       0     0     0\n",
+            "\t    disk0    ONLINE       0     0     0\n",
+            "\t    disk1    ONLINE       0     0     0\n",
+            "\n",
+            "errors: No known data errors\n",
+        );
+        assert_eq!(parse_error_counts(clean), (0, 0, 0));
+    }
+
+    #[test]
+    fn test_parse_error_counts_empty_output() {
+        assert_eq!(parse_error_counts(""), (0, 0, 0));
+    }
+
+    #[test]
+    fn test_parse_device_topology_multi_level() {
+        let vdevs = parse_device_topology(MULTI_LEVEL_STATUS);
+        assert_eq!(vdevs.len(), 2);
+        assert_eq!(vdevs[0].name, "mirror-0");
+        assert_eq!(vdevs[0].vdev_type, "mirror");
+        assert_eq!(vdevs[0].devices.len(), 2);
+        assert_eq!(vdevs[0].devices[1].name, "disk1");
+        assert_eq!(vdevs[0].devices[1].checksum_errors, 2);
+        assert_eq!(vdevs[1].name, "mirror-1");
+        assert_eq!(vdevs[1].devices.len(), 2);
+    }
+
+    #[test]
+    fn test_parse_pool_state() {
+        assert_eq!(parse_pool_state(MULTI_LEVEL_STATUS), "DEGRADED");
+        assert_eq!(parse_pool_state(SINGLE_DEVICE_STATUS), "ONLINE");
+        assert_eq!(parse_pool_state(""), "UNKNOWN");
+    }
+
+    #[test]
+    fn test_parse_capacity_handles_percent_and_plain() {
+        // `zpool list -H -o cap` returns "47%", the parseable (-p) form returns "47"
+        assert_eq!(parse_capacity("47%\n"), 47.0);
+        assert_eq!(parse_capacity("47\n"), 47.0);
+        assert_eq!(parse_capacity("-"), 0.0);
+    }
+
+    #[test]
+    fn test_is_vdev_name() {
+        assert!(is_vdev_name("mirror-0"));
+        assert!(is_vdev_name("raidz2-0"));
+        assert!(is_vdev_name("draid1-0"));
+        assert!(is_vdev_name("spare-0"));
+        assert!(!is_vdev_name("disk0"));
+        assert!(!is_vdev_name("tank"));
+    }
 }

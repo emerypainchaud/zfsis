@@ -26,6 +26,18 @@ pub enum AppError {
 
     #[error("Database error: {0}")]
     Database(String),
+
+    #[error("Path is not inside a ZFS mountpoint: {0}")]
+    PathOutsidePool(String),
+
+    #[error("Dataset is not mounted: {0}")]
+    DatasetNotMounted(String),
+
+    #[error("Job not found: {0}")]
+    JobNotFound(String),
+
+    #[error("Conflict: {0}")]
+    Conflict(String),
 }
 
 impl From<std::io::Error> for AppError {

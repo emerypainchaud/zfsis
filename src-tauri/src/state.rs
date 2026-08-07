@@ -8,6 +8,7 @@ use crate::database::Database;
 use crate::error::Result;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AppSettings {
     pub selected_pool: Option<String>,
     pub scrub_schedule_enabled: bool,
@@ -22,6 +23,8 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             selected_pool: None,
+            // On by default on purpose - see the seeded defaults in
+            // `Database::migrate_v1` for why a storage product ships scrubbing
             scrub_schedule_enabled: true,
             scrub_day: 0,  // Sunday
             scrub_hour: 3, // 3 AM
@@ -109,23 +112,6 @@ pub fn save_settings(state: State<'_, AppState>, new_settings: AppSettings) -> R
     state.save_settings(&new_settings)
 }
 
-// Additional database commands for recent projects and history
-
-#[tauri::command]
-pub fn add_recent_project(state: State<'_, AppState>, pool_name: String, project_name: String) -> Result<()> {
-    state.db.add_recent_project(&pool_name, &project_name)
-}
-
-#[tauri::command]
-pub fn get_recent_projects(state: State<'_, AppState>, limit: i32) -> Result<Vec<(String, String)>> {
-    state.db.get_recent_projects(limit)
-}
-
-#[tauri::command]
-pub fn log_mount_action(state: State<'_, AppState>, dataset_path: String, action: String) -> Result<()> {
-    state.db.log_mount_action(&dataset_path, &action)
-}
-
 // Pinned projects commands
 #[tauri::command]
 pub fn pin_project(state: State<'_, AppState>, project_path: String) -> Result<()> {
@@ -161,20 +147,22 @@ pub fn get_pinned_projects(state: State<'_, AppState>) -> Result<Vec<String>> {
     Ok(valid_projects)
 }
 
-#[tauri::command]
-pub fn is_project_pinned(state: State<'_, AppState>, project_path: String) -> Result<bool> {
-    state.db.is_project_pinned(&project_path)
-}
-
 // Project icons commands - handles image upload, conversion to .icns, and Finder folder icons
+//
+// Note: the folder mountpoints these commands write to (with sudo) are always derived
+// from ZFS in the backend, never accepted from the frontend. Taking paths from the
+// frontend would let a compromised webview point privileged file operations at
+// arbitrary locations on disk.
 #[tauri::command]
 pub fn upload_project_icon(
     state: State<'_, AppState>,
     project_path: String,
-    folder_mountpoints: Vec<String>,
     image_base64: String,
 ) -> Result<String> {
     use crate::icons;
+
+    // Derive the target folders from ZFS (validates project_path as a side effect)
+    let folder_mountpoints = zfs::get_project_mountpoints(&project_path)?;
 
     // Generate unique name from project path
     let safe_name = project_path.replace("/", "_").replace(" ", "_");
@@ -212,25 +200,17 @@ pub fn get_project_icon(state: State<'_, AppState>, project_path: String) -> Res
 }
 
 #[tauri::command]
-pub fn get_project_icon_path(state: State<'_, AppState>, project_path: String) -> Result<Option<String>> {
-    state.db.get_project_icon(&project_path)
-}
-
-#[tauri::command]
-pub fn get_all_project_icons(state: State<'_, AppState>) -> Result<Vec<(String, String)>> {
-    state.db.get_all_project_icons()
-}
-
-#[tauri::command]
 pub fn remove_project_icon(
     state: State<'_, AppState>,
     project_path: String,
-    folder_mountpoints: Vec<String>,
 ) -> Result<()> {
     use crate::icons;
 
     // Get existing icon path
     if let Some(icon_path) = state.db.get_project_icon(&project_path)? {
+        // Derive the target folders from ZFS (validates project_path as a side effect)
+        let folder_mountpoints = zfs::get_project_mountpoints(&project_path)?;
+
         // Remove icon from all folders (project + partitions)
         for mountpoint in &folder_mountpoints {
             icons::remove_folder_icon(mountpoint)?;
@@ -244,23 +224,13 @@ pub fn remove_project_icon(
     state.db.remove_project_icon(&project_path)
 }
 
-#[tauri::command]
-pub fn reapply_folder_icon(state: State<'_, AppState>, project_path: String, folder_mountpoints: Vec<String>) -> Result<()> {
-    use crate::icons;
-
-    if let Some(icon_path) = state.db.get_project_icon(&project_path)? {
-        for mountpoint in &folder_mountpoints {
-            icons::set_folder_icon(mountpoint, &icon_path)?;
-        }
-    }
-    Ok(())
-}
-
-/// Update project path in database tables after a rename
-/// This updates pinned_projects, project_icons, and recent_projects
+/// Update a dataset path in the database after a rename or re-parent
+///
+/// Cascades to descendants across pinned_projects, project_icons,
+/// dataset_mount_state and recent_datasets.
 #[tauri::command]
 pub fn update_project_path(state: State<'_, AppState>, old_path: String, new_path: String) -> Result<()> {
-    state.db.update_project_path(&old_path, &new_path)
+    state.db.update_dataset_path(&old_path, &new_path)
 }
 
 // Mount state tracking commands for auto-restore on boot
@@ -323,9 +293,11 @@ pub async fn restore_pool_state(state: State<'_, AppState>, pool_name: String) -
     // Get saved mount states
     let mount_states = state.db.get_mount_states_for_pool(&pool_name)?;
 
+    // No early return here: even with nothing to remount, the hygiene pass below
+    // must still run (a freshly created pool has no saved states but needs
+    // .metadata_never_index/.Trashes on every mountpoint).
     if mount_states.is_empty() {
         info!("No saved mount states for pool {pool_name}");
-        return Ok(result);
     }
 
     // Get password for mount operations
@@ -338,6 +310,15 @@ pub async fn restore_pool_state(state: State<'_, AppState>, pool_name: String) -
             return Ok(result);
         }
     };
+
+    // The pool root comes up first and always. It is the only dataset allowed to
+    // mount by itself (everything below it is `canmount=noauto`), and it is the anchor
+    // `/Volumes/<pool>` that the saved mounts below hang off - a project cannot be
+    // mounted into a directory that is not there. `zfs mount` on an already-mounted
+    // dataset is a no-op with a non-zero exit, so a failure here is only worth a log.
+    if let Err(e) = zfs::run_sudo_command(&password, zfs::ZFS_BIN, &["mount", &pool_name]) {
+        debug!("Pool root {pool_name} was not mounted by this pass: {e}");
+    }
 
     // Restore mount states
     for (dataset_path, should_be_mounted) in mount_states {
@@ -355,8 +336,8 @@ pub async fn restore_pool_state(state: State<'_, AppState>, pool_name: String) -
         if should_be_mounted && !is_mounted {
             // Need to mount
             debug!("Mounting dataset: {dataset_path}");
-            match mount_dataset_internal(&password, &dataset_path) {
-                Ok(()) => result.datasets_mounted += 1,
+            match zfs::run_sudo_command(&password, zfs::ZFS_BIN, &["mount", &dataset_path]) {
+                Ok(_) => result.datasets_mounted += 1,
                 Err(e) => {
                     let err_msg = format!("Failed to mount {dataset_path}: {e}");
                     debug!("{err_msg}");
@@ -372,6 +353,17 @@ pub async fn restore_pool_state(state: State<'_, AppState>, pool_name: String) -
         }
     }
 
+    // One hygiene pass for the whole pool once the mount loop is done: a boot restore
+    // brings up every dataset at once, and per-dataset passes would mean a burst of
+    // sudo processes at the worst possible moment.
+    match crate::fsops::paths::MountTable::load_for(&pool_name, true) {
+        Ok(table) => crate::commands::hygiene::ensure_hygiene_best_effort(
+            &password,
+            &table.mounted_mountpoints(),
+        ),
+        Err(e) => debug!("Could not list mountpoints of {pool_name} for hygiene: {e}"),
+    }
+
     info!(
         "Pool restore complete: imported={}, mounted={}, skipped={}, errors={}",
         result.pool_imported,
@@ -383,39 +375,8 @@ pub async fn restore_pool_state(state: State<'_, AppState>, pool_name: String) -
     Ok(result)
 }
 
-/// Internal helper to mount a dataset with sudo
-fn mount_dataset_internal(password: &str, dataset_path: &str) -> Result<()> {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-
-    let mut child = Command::new("/usr/bin/sudo")
-        .arg("-S")
-        .arg(zfs::ZFS_BIN)
-        .args(["mount", dataset_path])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| crate::error::AppError::ZfsCommand(e.to_string()))?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        writeln!(stdin, "{password}")
-            .map_err(|e| crate::error::AppError::ZfsCommand(format!("Failed to write to stdin: {e}")))?;
-    }
-
-    let output = child
-        .wait_with_output()
-        .map_err(|e| crate::error::AppError::ZfsCommand(e.to_string()))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(crate::error::AppError::ZfsCommand(stderr.to_string()));
-    }
-
-    Ok(())
-}
-
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RestoreResult {
     pub pool_imported: bool,
     pub datasets_mounted: u32,

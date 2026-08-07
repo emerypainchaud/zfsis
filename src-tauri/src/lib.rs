@@ -1,5 +1,8 @@
+use chrono::{Datelike, Local, Timelike};
 use log::{debug, error, info, warn};
 use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem, Submenu},
     tray::TrayIconBuilder,
@@ -7,13 +10,17 @@ use tauri::{
 };
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
+mod bins;
 mod commands;
 mod database;
 mod error;
+mod fsops;
 mod icons;
+mod jobs;
 mod state;
 
-use commands::{health, keychain, scheduler, zfs};
+use commands::{files, health, hygiene, keychain, scheduler, trash, zfs};
+use fsops::FsState;
 use state::AppState;
 
 /// Get pool health status for tray menu display
@@ -227,54 +234,216 @@ fn get_pinned_projects_with_status<R: Runtime>(app: &tauri::AppHandle<R>) -> Vec
     let mut result = Vec::new();
 
     // Get AppState from Tauri
-    if let Some(state) = app.try_state::<AppState>() {
-        // Get pinned projects from database
-        if let Ok(pinned_paths) = state.db.get_pinned_projects() {
-            for project_path in pinned_paths {
-                // Check if project still exists
-                if !zfs::dataset_exists(&project_path) {
-                    // Project no longer exists - remove from pinned and icons
-                    if let Err(e) = state.db.unpin_project(&project_path) {
-                        debug!("Tray cleanup: failed to unpin stale project {project_path}: {e}");
-                    }
-                    if let Err(e) = state.db.remove_project_icon(&project_path) {
-                        debug!("Tray cleanup: failed to remove icon for stale project {project_path}: {e}");
-                    }
-                    info!("Tray cleanup: removed stale pinned project: {project_path}");
-                    continue;
-                }
+    let Some(state) = app.try_state::<AppState>() else {
+        return result;
+    };
 
-                // Extract project name from path (e.g., "poolname/projectname" -> "projectname")
-                let project_name = project_path
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or(&project_path)
-                    .to_string();
+    let Ok(pinned_paths) = state.db.get_pinned_projects() else {
+        return result;
+    };
 
-                // Check mount status
-                let is_mounted = check_project_mounted(&project_path);
+    if pinned_paths.is_empty() {
+        return result;
+    }
 
-                result.push((project_path, project_name, is_mounted));
-            }
+    // One `zfs list` for every dataset instead of two processes per pinned project.
+    // A tray rebuild happens on every mount/unmount and right after wake, so the old
+    // per-project spawning produced a burst of ZFS processes each time.
+    let mount_states = match list_all_mount_states() {
+        Some(states) => states,
+        None => {
+            debug!("Tray: could not list datasets, leaving pinned projects as-is");
+            return result;
         }
+    };
+
+    for project_path in pinned_paths {
+        // A pinned path missing from the listing no longer exists
+        let Some(is_mounted) = mount_states.get(&project_path) else {
+            // Project no longer exists - remove from pinned and icons
+            if let Err(e) = state.db.unpin_project(&project_path) {
+                debug!("Tray cleanup: failed to unpin stale project {project_path}: {e}");
+            }
+            if let Err(e) = state.db.remove_project_icon(&project_path) {
+                debug!("Tray cleanup: failed to remove icon for stale project {project_path}: {e}");
+            }
+            info!("Tray cleanup: removed stale pinned project: {project_path}");
+            continue;
+        };
+
+        let label = tray_breadcrumb_label(&project_path);
+        result.push((project_path, label, *is_mounted));
     }
 
     result
 }
 
-fn check_project_mounted(project_path: &str) -> bool {
-    // Run zfs get mounted command
-    let output = std::process::Command::new(zfs::ZFS_BIN)
-        .args(["get", "-H", "-o", "value", "mounted", project_path])
-        .output();
+/// Tray label for a pinned dataset: the path below the pool, as a breadcrumb.
+///
+/// Pinned datasets can sit at any depth now, and the last segment alone is
+/// ambiguous (every project has an `HR_media`). The list stays flat - nesting the
+/// hierarchy into submenus would bury a mount action several levels deep.
+fn tray_breadcrumb_label(dataset_path: &str) -> String {
+    let mut segments = dataset_path.split('/');
+    // Drop the pool name; it is the same for every pinned item
+    segments.next();
 
-    match output {
-        Ok(output) => {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            stdout.trim().to_lowercase() == "yes"
-        }
-        Err(_) => false,
+    let label = segments.collect::<Vec<&str>>().join(" › ");
+    if label.is_empty() {
+        // A pinned pool root has nothing below it to show
+        dataset_path.to_string()
+    } else {
+        label
     }
+}
+
+/// List every dataset and its mount status in a single `zfs` invocation.
+/// Returns `None` if the listing failed (e.g. no pool imported).
+fn list_all_mount_states() -> Option<std::collections::HashMap<String, bool>> {
+    let output = std::process::Command::new(zfs::ZFS_BIN)
+        .args(["list", "-H", "-o", "name,mounted"])
+        .output()
+        .ok()?;
+
+    if !output.status.success() {
+        return None;
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut states = std::collections::HashMap::new();
+
+    for line in stdout.lines() {
+        let mut parts = line.split('\t');
+        let (Some(name), Some(mounted)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        states.insert(name.to_string(), mounted.trim().eq_ignore_ascii_case("yes"));
+    }
+
+    Some(states)
+}
+
+/// How often the in-app scrub scheduler wakes to compare the clock to the schedule.
+const SCRUB_SCHEDULER_TICK: Duration = Duration::from_secs(300);
+
+/// Spawn the background task that runs scheduled scrubs.
+///
+/// Earlier versions installed a LaunchAgent that ran `zpool scrub <pool>` as the
+/// unprivileged user, so the weekly scrub always failed silently. ZFSIS is a menu-bar
+/// app with launch-at-startup and holds the keychain credentials needed for `sudo`,
+/// so the schedule is evaluated in-process instead.
+fn spawn_scrub_scheduler(db: Arc<database::Database>) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(SCRUB_SCHEDULER_TICK).await;
+
+            let Some((pool, slot)) = due_scheduled_scrub(&db) else {
+                continue;
+            };
+
+            info!("Starting scheduled scrub for pool {pool} (slot {slot})");
+
+            // Record the slot before starting: a failing scrub must not be retried on
+            // every tick for the rest of the scheduled hour.
+            if let Err(e) = db.set_setting(scheduler::KEY_LAST_SCHEDULED_SCRUB, &slot) {
+                warn!("Failed to record scheduled scrub slot: {e}");
+            }
+
+            if let Err(e) = health::trigger_scrub(pool.clone()).await {
+                warn!("Scheduled scrub for pool {pool} failed: {e}");
+            }
+        }
+    });
+}
+
+/// Determine whether a scheduled scrub is due right now.
+///
+/// Returns the target pool and the slot identifier of the current scheduled hour, or
+/// `None` if the schedule is disabled, does not match the current local time, has
+/// already been run for this slot, or has no imported pool to run against.
+fn due_scheduled_scrub(db: &database::Database) -> Option<(String, String)> {
+    let enabled = db
+        .get_setting(scheduler::KEY_SCHEDULE_ENABLED)
+        .ok()
+        .flatten()
+        .is_some_and(|v| v == "true");
+
+    if !enabled {
+        return None;
+    }
+
+    // Defaults mirror AppSettings::default() (Sunday at 3 AM)
+    let day = db
+        .get_setting(scheduler::KEY_SCRUB_DAY)
+        .ok()
+        .flatten()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    let hour = db
+        .get_setting(scheduler::KEY_SCRUB_HOUR)
+        .ok()
+        .flatten()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(3);
+
+    let now = Local::now();
+    if now.weekday().num_days_from_sunday() != day || now.hour() != hour {
+        return None;
+    }
+
+    // One scrub per scheduled slot, even though we tick several times per hour
+    let slot = now.format("%Y-%m-%dT%H").to_string();
+    if db
+        .get_setting(scheduler::KEY_LAST_SCHEDULED_SCRUB)
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some(slot.as_str())
+    {
+        return None;
+    }
+
+    // The pool is checked last, inside the scheduled hour, so an unusable schedule
+    // costs one warning a week rather than one every tick.
+    let configured = db.get_setting(scheduler::KEY_SCRUB_POOL).ok().flatten();
+    let selected = db.get_setting("selected_pool").ok().flatten();
+
+    let Some(pool) = scheduled_scrub_pool(configured.clone(), selected, |pool| {
+        zfs::is_pool_imported(pool.to_string()).unwrap_or(false)
+    }) else {
+        warn!(
+            "Scheduled scrub skipped: no imported pool to scrub (configured: {})",
+            configured.as_deref().unwrap_or("none")
+        );
+        // Burn the slot so the warning is weekly, not every five minutes for an hour
+        if let Err(e) = db.set_setting(scheduler::KEY_LAST_SCHEDULED_SCRUB, &slot) {
+            warn!("Failed to record skipped scrub slot: {e}");
+        }
+        return None;
+    };
+
+    Some((pool, slot))
+}
+
+/// The pool a scheduled scrub should actually run against.
+///
+/// The configured pool wins, but only while it is imported: a pool that was exported
+/// or renamed months ago would otherwise fail the scrub every single week, forever,
+/// with nobody watching. `is_imported` is a parameter so the decision can be tested
+/// without a pool.
+fn scheduled_scrub_pool(
+    configured: Option<String>,
+    selected: Option<String>,
+    is_imported: impl Fn(&str) -> bool,
+) -> Option<String> {
+    [configured, selected]
+        .into_iter()
+        .flatten()
+        .find(|pool| !pool.is_empty() && is_imported(pool))
 }
 
 fn setup_tray<R: Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<()> {
@@ -352,17 +521,6 @@ fn handle_mount_action<R: Runtime>(app: tauri::AppHandle<R>, project_path: Strin
 
     // Spawn async task to handle mount/unmount
     tauri::async_runtime::spawn(async move {
-        // Extract pool and project from path (e.g., "poolname/projectname")
-        let parts: Vec<&str> = project_path.splitn(2, '/').collect();
-        if parts.len() != 2 {
-            error!("Invalid project path for mount action: {project_path}");
-            notify_mount_error(&app, &project_path, "Invalid project path");
-            return;
-        }
-
-        let pool = parts[0].to_string();
-        let project = parts[1].to_string();
-
         // Check if credentials are available before attempting mount/unmount
         if !keychain::has_credentials().unwrap_or(false) {
             warn!("No credentials stored - cannot {action} {project_path}");
@@ -375,15 +533,19 @@ fn handle_mount_action<R: Runtime>(app: tauri::AppHandle<R>, project_path: Strin
             return;
         }
 
+        // Pinned datasets can sit at any depth, so the full path goes straight to the
+        // path-generic commands (which validate it) instead of being split into
+        // pool + project first.
         let result = if mount {
-            zfs::mount_project_recursive(pool, project).await
+            zfs::mount_recursive(project_path.clone()).await
         } else {
-            zfs::unmount_project_recursive(pool, project).await
+            zfs::unmount_recursive(project_path.clone()).await
         };
 
         match result {
             Ok(()) => {
                 info!("Successfully {action}ed {project_path}");
+                persist_tray_mount_state(&app, &project_path, mount);
             }
             Err(e) => {
                 error!("Failed to {action} {project_path}: {e:?}");
@@ -399,6 +561,68 @@ fn handle_mount_action<R: Runtime>(app: tauri::AppHandle<R>, project_path: Strin
             let _ = window.emit("tray-mount-changed", &project_path);
         }
     });
+}
+
+/// Record what the tray just did in `dataset_mount_state`.
+///
+/// The UI path writes these rows through `state::set_mount_state` after every
+/// mount/unmount; the tray did not, so `restore_pool_state` reversed tray actions on
+/// the next launch - unmount a project from the menu bar, reboot, and it is mounted
+/// again because the database still remembers it as mounted.
+fn persist_tray_mount_state<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    project_path: &str,
+    mounted: bool,
+) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+
+    // The same single `zfs list` the tray menu already leans on, rather than one
+    // process per dataset in the subtree
+    let datasets: Vec<String> = list_all_mount_states()
+        .map(|states| states.into_keys().collect())
+        .unwrap_or_default();
+
+    for (dataset, pool, mounted) in tray_mount_state_rows(&datasets, project_path, mounted) {
+        if let Err(e) = state.db.set_mount_state(&dataset, &pool, mounted) {
+            warn!("Could not record mount state for {dataset}: {e}");
+        }
+    }
+}
+
+/// The `dataset_mount_state` rows a tray mount/unmount implies: the dataset itself
+/// plus every dataset below it, since `mount_recursive`/`unmount_recursive` moved the
+/// whole subtree.
+///
+/// The dataset itself is always included, even when the listing did not name it -
+/// a failed `zfs list` must not silently turn the action into a no-op that the next
+/// restore reverses.
+fn tray_mount_state_rows(
+    datasets: &[String],
+    project_path: &str,
+    mounted: bool,
+) -> Vec<(String, String, bool)> {
+    let pool = project_path
+        .split('/')
+        .next()
+        .unwrap_or(project_path)
+        .to_string();
+
+    // Whole segments only: `tank/PROJECT_OLD` is not below `tank/PROJECT`
+    let prefix = format!("{project_path}/");
+    let mut rows: Vec<(String, String, bool)> = datasets
+        .iter()
+        .filter(|dataset| *dataset == project_path || dataset.starts_with(&prefix))
+        .map(|dataset| (dataset.clone(), pool.clone(), mounted))
+        .collect();
+
+    if !rows.iter().any(|(dataset, _, _)| dataset == project_path) {
+        rows.push((project_path.to_string(), pool.clone(), mounted));
+    }
+
+    rows.sort();
+    rows
 }
 
 fn notify_mount_error<R: Runtime>(app: &tauri::AppHandle<R>, project: &str, message: &str) {
@@ -480,13 +704,29 @@ pub fn run() {
         }
     };
 
+    // File commands share the database with the rest of the app, plus their own
+    // mount-table cache, clone-capability cache and job registry
+    let fs_state = FsState::new(app_state.db.clone());
+
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_shell::init())
         .manage(app_state)
+        .manage(fs_state)
         .setup(|app| {
             // Set up tray with full menu
             setup_tray(app.handle())?;
+
+            // Take over whatever the old scrub LaunchAgent was configured to do, then
+            // get rid of it. Runs before anything reads the schedule.
+            scheduler::migrate_legacy_scrub_schedule(&app.state::<AppState>().db);
+
+            // Start the in-app scrub scheduler (replaces the old scrub LaunchAgent)
+            spawn_scrub_scheduler(app.state::<AppState>().db.clone());
+
+            // Jobs that were running when the app stopped can never resume - mark them
+            // failed and trim the 24h history before the UI asks for it
+            files::reconcile_jobs_on_startup(&app.state::<AppState>().db);
 
             // Show window on first launch for setup
             if let Some(window) = app.get_webview_window("main") {
@@ -505,17 +745,15 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             // ZFS commands
             zfs::list_pools,
-            zfs::list_projects,
-            zfs::list_partitions,
-            zfs::create_project,
-            zfs::create_partition,
+            zfs::get_dataset_tree,
+            zfs::create_dataset,
             zfs::delete_dataset,
             zfs::rename_dataset,
             zfs::get_dataset_info,
             zfs::mount_dataset,
             zfs::unmount_dataset,
-            zfs::mount_project_recursive,
-            zfs::unmount_project_recursive,
+            zfs::mount_recursive,
+            zfs::unmount_recursive,
             zfs::reapply_permissions,
             zfs::reapply_permissions_recursive,
             zfs::is_dataset_mounted,
@@ -524,6 +762,20 @@ pub fn run() {
             zfs::list_importable_pools,
             zfs::import_pool,
             zfs::export_pool,
+            // File browser + file jobs
+            files::list_directory,
+            files::create_directory,
+            files::rename_entry,
+            files::get_clone_capability,
+            files::enqueue_move_job,
+            files::enqueue_delete_job,
+            files::list_jobs,
+            files::get_job,
+            files::cancel_job,
+            // Volume hygiene (Spotlight exclusion + Finder trash) and Empty Trash
+            hygiene::reconcile_pool_hygiene,
+            trash::get_trash_usage,
+            trash::empty_trash,
             // Health commands
             health::get_pool_status,
             health::trigger_scrub,
@@ -543,9 +795,6 @@ pub fn run() {
             // State commands
             state::get_settings,
             state::save_settings,
-            state::add_recent_project,
-            state::get_recent_projects,
-            state::log_mount_action,
             // Mount state tracking
             state::set_mount_state,
             state::get_mount_states_for_pool,
@@ -554,14 +803,10 @@ pub fn run() {
             state::pin_project,
             state::unpin_project,
             state::get_pinned_projects,
-            state::is_project_pinned,
             // Project icons (image upload, .icns conversion, Finder folder icons)
             state::upload_project_icon,
             state::get_project_icon,
-            state::get_project_icon_path,
-            state::get_all_project_icons,
             state::remove_project_icon,
-            state::reapply_folder_icon,
             state::update_project_path,
             // Tray commands
             refresh_tray,
@@ -584,4 +829,102 @@ pub fn run() {
             }
             std::process::exit(1);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_tray_breadcrumb_label() {
+        assert_eq!(tray_breadcrumb_label("tank/PROJECT"), "PROJECT");
+        assert_eq!(
+            tray_breadcrumb_label("tank/2025/HEATED_RIVALRY"),
+            "2025 › HEATED_RIVALRY"
+        );
+        assert_eq!(
+            tray_breadcrumb_label("tank/2025/HEATED_RIVALRY/HR_media"),
+            "2025 › HEATED_RIVALRY › HR_media"
+        );
+        // A pinned pool root has nothing below it to show
+        assert_eq!(tray_breadcrumb_label("tank"), "tank");
+    }
+
+    /// Regression: the tray wrote no mount state at all, so `restore_pool_state`
+    /// remounted on the next launch everything the user had just unmounted from the
+    /// menu bar (and vice versa).
+    #[test]
+    fn test_tray_mount_state_rows_cover_the_whole_subtree() {
+        let datasets = vec![
+            "tank".to_string(),
+            "tank/2026".to_string(),
+            "tank/2026/TCOTS".to_string(),
+            "tank/2026/TCOTS/TCOTS_media".to_string(),
+            "tank/2026/TCOTS/TCOTS_render".to_string(),
+            // Shares a prefix but is not below it
+            "tank/2026/TCOTS_OLD".to_string(),
+            "other/PROJECT".to_string(),
+        ];
+
+        assert_eq!(
+            tray_mount_state_rows(&datasets, "tank/2026/TCOTS", false),
+            vec![
+                ("tank/2026/TCOTS".to_string(), "tank".to_string(), false),
+                (
+                    "tank/2026/TCOTS/TCOTS_media".to_string(),
+                    "tank".to_string(),
+                    false
+                ),
+                (
+                    "tank/2026/TCOTS/TCOTS_render".to_string(),
+                    "tank".to_string(),
+                    false
+                ),
+            ]
+        );
+
+        // Mount records the same subtree the other way round
+        assert!(tray_mount_state_rows(&datasets, "tank/2026/TCOTS", true)
+            .iter()
+            .all(|(_, _, mounted)| *mounted));
+
+        // A listing that failed still records the dataset the user acted on
+        assert_eq!(
+            tray_mount_state_rows(&[], "tank/2026/TCOTS", true),
+            vec![("tank/2026/TCOTS".to_string(), "tank".to_string(), true)]
+        );
+    }
+
+    /// Regression: the scheduled scrub took the stored pool on faith. A pool that had
+    /// been exported or renamed meant `zpool scrub` failing every week forever, with
+    /// nothing but a log line nobody reads.
+    #[test]
+    fn test_scheduled_scrub_pool_requires_an_imported_pool() {
+        let imported = |pool: &str| pool == "tank";
+
+        // The configured pool wins while it is there
+        assert_eq!(
+            scheduled_scrub_pool(Some("tank".into()), Some("archive".into()), imported),
+            Some("tank".to_string())
+        );
+
+        // Stale configured pool falls back to the selected one
+        assert_eq!(
+            scheduled_scrub_pool(Some("gone".into()), Some("tank".into()), imported),
+            Some("tank".to_string())
+        );
+
+        // Empty is the same as unset (uninstall writes "" into scrub_pool)
+        assert_eq!(
+            scheduled_scrub_pool(Some(String::new()), Some("tank".into()), imported),
+            Some("tank".to_string())
+        );
+
+        // Nothing imported: skip rather than fail weekly
+        assert_eq!(
+            scheduled_scrub_pool(Some("gone".into()), Some("also-gone".into()), imported),
+            None
+        );
+        assert_eq!(scheduled_scrub_pool(None, None, imported), None);
+    }
 }

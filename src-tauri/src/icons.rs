@@ -48,6 +48,11 @@ fn is_safe_path(path: &str) -> bool {
     true
 }
 
+// Absolute paths to the system binaries used for Finder icon handling.
+// Never invoke these by bare name: under `sudo` a bare name is resolved through
+// PATH, which would allow a hijacked binary to run with elevated privileges.
+use crate::bins::{CHFLAGS_BIN, CP_BIN, OSASCRIPT_BIN, RM_BIN, SETFILE_BIN, TOUCH_BIN};
+
 /// Icon sizes required for macOS .icns files
 /// Format: (pixel_size, IconType)
 const ICON_SIZES: &[(u32, IconType)] = &[
@@ -216,13 +221,13 @@ pub fn set_folder_icon(folder_path: &str, icon_path: &str) -> Result<()> {
 
     // Remove existing icon file first using sudo
     if volume_icon_path.exists() {
-        if let Err(e) = run_sudo_simple(&password, "rm", &["-f", &volume_icon_str]) {
+        if let Err(e) = run_sudo_simple(&password, RM_BIN, &["-f", &volume_icon_str]) {
             warn!("Failed to remove existing icon with sudo: {e}");
         }
     }
 
     // Copy the icns file using sudo
-    if let Err(e) = run_sudo_simple(&password, "cp", &[icon_path, &volume_icon_str]) {
+    if let Err(e) = run_sudo_simple(&password, CP_BIN, &[icon_path, &volume_icon_str]) {
         warn!("Failed to copy icon file with sudo: {e}");
         return Ok(());
     }
@@ -233,41 +238,19 @@ pub fn set_folder_icon(folder_path: &str, icon_path: &str) -> Result<()> {
     Ok(())
 }
 
-/// Helper to run a simple sudo command
+/// Helper to run a simple sudo command.
+///
+/// Delegates to the shared sudo runner in `commands::zfs` so retry behaviour and
+/// invalid-credential detection are consistent across the app. `cmd` must be an
+/// absolute path so `sudo` never resolves the binary through `PATH`.
 fn run_sudo_simple(password: &str, cmd: &str, args: &[&str]) -> Result<()> {
-    use std::io::Write;
-    use std::process::Stdio;
-
-    let mut child = Command::new("/usr/bin/sudo")
-        .arg("-S")
-        .arg(cmd)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| AppError::Io(e.to_string()))?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        writeln!(stdin, "{password}").ok();
-    }
-
-    let output = child
-        .wait_with_output()
-        .map_err(|e| AppError::Io(e.to_string()))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(AppError::Io(stderr.to_string()));
-    }
-
-    Ok(())
+    crate::commands::zfs::run_sudo_command(password, cmd, args).map(|_| ())
 }
 
 /// Apply icon attributes without sudo
 fn apply_icon_attributes(folder_path: &str, volume_icon_path: &str) {
     // Try to set the custom icon attribute using SetFile
-    let setfile_result = Command::new("SetFile")
+    let setfile_result = Command::new(SETFILE_BIN)
         .arg("-a")
         .arg("C")
         .arg(folder_path)
@@ -275,10 +258,10 @@ fn apply_icon_attributes(folder_path: &str, volume_icon_path: &str) {
 
     if let Ok(output) = setfile_result {
         if output.status.success() {
-            if let Err(e) = Command::new("chflags").arg("hidden").arg(volume_icon_path).output() {
+            if let Err(e) = Command::new(CHFLAGS_BIN).arg("hidden").arg(volume_icon_path).output() {
                 warn!("Failed to hide volume icon: {e}");
             }
-            if let Err(e) = Command::new("touch").arg(folder_path).output() {
+            if let Err(e) = Command::new(TOUCH_BIN).arg(folder_path).output() {
                 warn!("Failed to touch folder: {e}");
             }
             return;
@@ -296,7 +279,7 @@ fn apply_icon_attributes(folder_path: &str, volume_icon_path: &str) {
         "#
     );
 
-    if let Err(e) = Command::new("osascript")
+    if let Err(e) = Command::new(OSASCRIPT_BIN)
         .arg("-l")
         .arg("AppleScript")
         .arg("-e")
@@ -306,10 +289,10 @@ fn apply_icon_attributes(folder_path: &str, volume_icon_path: &str) {
         warn!("AppleScript icon set failed: {e}");
     }
 
-    if let Err(e) = Command::new("chflags").arg("hidden").arg(volume_icon_path).output() {
+    if let Err(e) = Command::new(CHFLAGS_BIN).arg("hidden").arg(volume_icon_path).output() {
         warn!("Failed to hide volume icon: {e}");
     }
-    if let Err(e) = Command::new("touch").arg(folder_path).output() {
+    if let Err(e) = Command::new(TOUCH_BIN).arg(folder_path).output() {
         warn!("Failed to touch folder: {e}");
     }
 }
@@ -317,17 +300,17 @@ fn apply_icon_attributes(folder_path: &str, volume_icon_path: &str) {
 /// Apply icon attributes with sudo
 fn apply_icon_attributes_sudo(password: &str, folder_path: &str, volume_icon_path: &str) {
     // Try SetFile with sudo
-    if let Err(e) = run_sudo_simple(password, "SetFile", &["-a", "C", folder_path]) {
+    if let Err(e) = run_sudo_simple(password, SETFILE_BIN, &["-a", "C", folder_path]) {
         warn!("SetFile failed for {folder_path}: {e}");
     }
 
     // Hide the icon file with sudo
-    if let Err(e) = run_sudo_simple(password, "chflags", &["hidden", volume_icon_path]) {
+    if let Err(e) = run_sudo_simple(password, CHFLAGS_BIN, &["hidden", volume_icon_path]) {
         warn!("chflags hidden failed for {volume_icon_path}: {e}");
     }
 
     // Touch folder to refresh Finder
-    if let Err(e) = run_sudo_simple(password, "touch", &[folder_path]) {
+    if let Err(e) = run_sudo_simple(password, TOUCH_BIN, &[folder_path]) {
         warn!("touch failed for {folder_path}: {e}");
     }
 }
@@ -355,12 +338,12 @@ pub fn remove_folder_icon(folder_path: &str) -> Result<()> {
     if let Ok(password) = get_password() {
         // Remove the .VolumeIcon.icns file with sudo
         if volume_icon_path.exists() {
-            if let Err(e) = run_sudo_simple(&password, "rm", &["-f", &volume_icon_str]) {
+            if let Err(e) = run_sudo_simple(&password, RM_BIN, &["-f", &volume_icon_str]) {
                 warn!("Failed to remove volume icon file: {e}");
             }
         }
         // Clear the custom icon attribute with sudo
-        if let Err(e) = run_sudo_simple(&password, "SetFile", &["-a", "c", folder_path]) {
+        if let Err(e) = run_sudo_simple(&password, SETFILE_BIN, &["-a", "c", folder_path]) {
             warn!("Failed to clear icon attribute: {e}");
         }
     } else {
@@ -370,7 +353,7 @@ pub fn remove_folder_icon(folder_path: &str) -> Result<()> {
                 warn!("Failed to remove volume icon file (no sudo): {e}");
             }
         }
-        if let Err(e) = Command::new("SetFile")
+        if let Err(e) = Command::new(SETFILE_BIN)
             .arg("-a")
             .arg("c")
             .arg(folder_path)
@@ -389,7 +372,7 @@ pub fn remove_folder_icon(folder_path: &str) -> Result<()> {
         "#
     );
 
-    if let Err(e) = Command::new("osascript")
+    if let Err(e) = Command::new(OSASCRIPT_BIN)
         .arg("-l")
         .arg("AppleScript")
         .arg("-e")

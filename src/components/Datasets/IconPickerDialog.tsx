@@ -1,84 +1,77 @@
-import { useState, useRef } from 'react';
+import { useRef, useState } from 'react';
 import {
   Dialog,
   DialogContent,
+  DialogDescription,
   DialogHeader,
   DialogTitle,
-  DialogDescription,
 } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
 import { Alert, AlertDescription } from '@/components/ui/alert';
-import { useProjectStore } from '@/stores/projectStore';
+import { useDatasetStore } from '@/stores/datasetStore';
 import { useToast } from '@/hooks/use-toast';
-import { Upload, Trash2, FolderOpen, Loader2, AlertTriangle } from 'lucide-react';
+import { AlertTriangle, FolderOpen, Loader2, Trash2, Upload } from 'lucide-react';
 
 interface IconPickerDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  projectPath: string;
-  folderMountpoint: string;
+  /** Any dataset path - icons are not a project-only feature. */
+  datasetPath: string;
 }
 
-export function IconPickerDialog({ open, onOpenChange, projectPath, folderMountpoint }: IconPickerDialogProps) {
-  const { getProjectIcon, uploadProjectIcon, removeProjectIcon, hasIcon, isMounted } = useProjectStore();
+/** Refuse anything the backend would only reject after a base64 round trip. */
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+
+export function IconPickerDialog({ open, onOpenChange, datasetPath }: IconPickerDialogProps) {
+  const { getIcon, uploadIcon, removeIcon, hasIcon, isMounted } = useDatasetStore();
   const { toast } = useToast();
-  const mounted = isMounted(projectPath);
+  const mounted = isMounted(datasetPath);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const [isUploading, setIsUploading] = useState(false);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
 
-  const currentIcon = getProjectIcon(projectPath);
-  const hasExistingIcon = hasIcon(projectPath);
+  const currentIcon = getIcon(datasetPath);
+  const hasExistingIcon = hasIcon(datasetPath);
 
   const handleFileSelect = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (!file) return;
 
-    // Validate file type
     if (!file.type.startsWith('image/')) {
       toast({
         title: 'Invalid file type',
         description: 'Please select a PNG or JPEG image',
-        variant: 'destructive'
+        variant: 'destructive',
       });
       return;
     }
 
-    // Validate file size (max 10MB)
-    if (file.size > 10 * 1024 * 1024) {
+    if (file.size > MAX_IMAGE_BYTES) {
       toast({
         title: 'File too large',
         description: 'Please select an image under 10MB',
-        variant: 'destructive'
+        variant: 'destructive',
       });
       return;
     }
 
-    // Read file as base64
     const reader = new FileReader();
-    reader.onload = async (e) => {
-      const base64 = e.target?.result as string;
-      // Remove the data:image/...;base64, prefix
-      const base64Data = base64.split(',')[1];
+    reader.onload = async (loaded) => {
+      const dataUrl = loaded.target?.result as string;
+      const base64Data = dataUrl.split(',')[1];
 
-      // Show preview
-      setPreviewUrl(base64);
-
-      // Upload to backend
+      setPreviewUrl(dataUrl);
       setIsUploading(true);
       try {
-        await uploadProjectIcon(projectPath, folderMountpoint, base64Data);
-        toast({
-          title: 'Icon set',
-          description: 'Project icon has been applied to the folder'
-        });
+        await uploadIcon(datasetPath, base64Data);
+        toast({ title: 'Icon set', description: 'Applied to the folder in Finder' });
         onOpenChange(false);
       } catch (error) {
         toast({
           title: 'Failed to set icon',
           description: error instanceof Error ? error.message : 'An error occurred',
-          variant: 'destructive'
+          variant: 'destructive',
         });
       } finally {
         setIsUploading(false);
@@ -87,7 +80,6 @@ export function IconPickerDialog({ open, onOpenChange, projectPath, folderMountp
     };
     reader.readAsDataURL(file);
 
-    // Reset file input
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
     }
@@ -96,17 +88,14 @@ export function IconPickerDialog({ open, onOpenChange, projectPath, folderMountp
   const handleRemove = async () => {
     setIsUploading(true);
     try {
-      await removeProjectIcon(projectPath, folderMountpoint);
-      toast({
-        title: 'Icon removed',
-        description: 'Project icon has been removed from the folder'
-      });
+      await removeIcon(datasetPath);
+      toast({ title: 'Icon removed', description: 'Removed from the folder in Finder' });
       onOpenChange(false);
     } catch (error) {
       toast({
         title: 'Failed to remove icon',
         description: error instanceof Error ? error.message : 'An error occurred',
-        variant: 'destructive'
+        variant: 'destructive',
       });
     } finally {
       setIsUploading(false);
@@ -119,39 +108,33 @@ export function IconPickerDialog({ open, onOpenChange, projectPath, folderMountp
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-md">
         <DialogHeader>
-          <DialogTitle>Set Project Icon</DialogTitle>
+          <DialogTitle>Set folder icon</DialogTitle>
           <DialogDescription>
-            Upload an image to use as the folder icon in Finder
+            Upload an image to use as this dataset's folder icon in Finder
           </DialogDescription>
         </DialogHeader>
 
         <div className="space-y-4">
-          {/* Mount Warning */}
           {!mounted && (
             <Alert variant="destructive">
               <AlertTriangle className="h-4 w-4" />
               <AlertDescription>
-                Project must be mounted to change the icon. Mount the project first.
+                The dataset must be mounted to change its icon - the icon is written to the folder
+                itself, which does not exist while it is unmounted.
               </AlertDescription>
             </Alert>
           )}
 
-          {/* Preview */}
           <div className="flex justify-center py-4">
             <div className="w-24 h-24 rounded-lg bg-secondary flex items-center justify-center overflow-hidden">
               {displayIcon ? (
-                <img
-                  src={displayIcon}
-                  alt="Project icon"
-                  className="w-full h-full object-cover"
-                />
+                <img src={displayIcon} alt="Folder icon" className="w-full h-full object-cover" />
               ) : (
-                <FolderOpen className="h-12 w-12 text-muted-foreground" />
+                <FolderOpen className="h-12 w-12 text-muted-foreground" aria-hidden="true" />
               )}
             </div>
           </div>
 
-          {/* Upload Button */}
           <div className="flex flex-col gap-2">
             <input
               ref={fileInputRef}
@@ -169,32 +152,27 @@ export function IconPickerDialog({ open, onOpenChange, projectPath, folderMountp
             >
               {isUploading ? (
                 <>
-                  <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                  <Loader2 className="h-4 w-4 mr-2 animate-spin" aria-hidden="true" />
                   Processing...
                 </>
               ) : (
                 <>
-                  <Upload className="h-4 w-4 mr-2" />
-                  {hasExistingIcon ? 'Change Icon' : 'Upload Image'}
+                  <Upload className="h-4 w-4 mr-2" aria-hidden="true" />
+                  {hasExistingIcon ? 'Change icon' : 'Upload image'}
                 </>
               )}
             </Button>
 
             <p className="text-xs text-muted-foreground text-center">
-              PNG or JPEG, max 10MB. Will be converted to macOS icon format.
+              PNG or JPEG, max 10MB. Converted to macOS icon format.
             </p>
           </div>
 
-          {/* Actions */}
           <div className="flex justify-between pt-2 border-t">
             {hasExistingIcon ? (
-              <Button
-                variant="destructive"
-                onClick={handleRemove}
-                disabled={isUploading || !mounted}
-              >
-                <Trash2 className="h-4 w-4 mr-2" />
-                Remove Icon
+              <Button variant="destructive" onClick={handleRemove} disabled={isUploading || !mounted}>
+                <Trash2 className="h-4 w-4 mr-2" aria-hidden="true" />
+                Remove icon
               </Button>
             ) : (
               <div />

@@ -4,13 +4,18 @@ import { cva, type VariantProps } from "class-variance-authority"
 import { cn } from "@/lib/utils"
 
 const alertVariants = cva(
-  "relative w-full rounded-lg border p-4 [&>svg~*]:pl-7 [&>svg+div]:translate-y-[-3px] [&>svg]:absolute [&>svg]:left-4 [&>svg]:top-4 [&>svg]:text-foreground",
+  "relative w-full rounded-md border p-sp-3 [&>svg~*]:pl-6 [&>svg+div]:translate-y-[-2px] [&>svg]:absolute [&>svg]:left-sp-3 [&>svg]:top-sp-3 [&>svg]:size-4 [&>svg]:text-current",
   {
     variants: {
       variant: {
-        default: "bg-background text-foreground",
-        destructive:
-          "border-destructive/50 text-destructive dark:border-destructive [&>svg]:text-destructive",
+        default: "bg-surface0 text-subtext0",
+        // The tinted variants are the same 15%-wash recipe as `.chip .tint-*`,
+        // so an inline chip and a full-width alert about the same condition
+        // read as the same hue rather than two different reds.
+        destructive: "tint-destructive",
+        warning: "tint-warning",
+        success: "tint-success",
+        info: "tint-info",
       },
     },
     defaultVariants: {
@@ -50,7 +55,7 @@ const AlertDescription = React.forwardRef<
 >(({ className, ...props }, ref) => (
   <div
     ref={ref}
-    className={cn("text-sm [&_p]:leading-relaxed", className)}
+    className={cn("text-fs-sm [&_p]:leading-relaxed", className)}
     {...props}
   />
 ))

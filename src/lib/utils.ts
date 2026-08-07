@@ -90,33 +90,52 @@ export class AsyncCache<T> {
   }
 }
 
+/** The backend's own ceiling for one dataset name segment. */
+export const MAX_DATASET_NAME_LENGTH = 255;
+
 /**
- * Validate a ZFS dataset name (project or partition)
- * Must match the Rust validation in zfs.rs
- * - Only alphanumeric, underscore, hyphen, and period allowed
- * - Cannot start with a hyphen
- * - Cannot contain '..'
- * - Max length 255 characters
+ * Cheap, universal checks on a dataset name, for the CREATE and RENAME dialogs.
+ *
+ * Deliberately not a copy of the backend's rule, and this is the same bargain
+ * `PromptDialog` already makes for file names: "Name validation is deliberately
+ * NOT duplicated here … a second copy of those rules in the webview is a copy
+ * that drifts." It had drifted. The frontend enforced an ASCII-only character
+ * class (`/^[a-zA-Z0-9_.-]+$/`) while the backend tests `char::is_alphanumeric`,
+ * which is Unicode-aware — so `CAFÉ_2026`, `Ökonomie` and `納品` were all names
+ * ZFS and the backend accept, refused by a dialog that would not even let the
+ * button be pressed. There is no error message to read in that state and nothing
+ * to appeal to; the name is simply unavailable, for no reason the app gives.
+ *
+ * So what stays here is only what is true everywhere and costs nothing:
+ *
+ *   • a name must exist
+ *   • no `/` — that is the dataset path separator, not a character in a name
+ *   • no leading `-` — every ZFS command would read it as a flag
+ *   • a length bound
+ *
+ * Everything else — shell metacharacters, `..`, spaces, whatever ZFS itself
+ * refuses — is checked by the backend on every call and comes back as a message
+ * the dialogs already surface as a toast. One authority, and it is the one that
+ * actually performs the operation.
  */
 export function validateDatasetName(name: string): { valid: boolean; error?: string } {
   if (!name || name.length === 0) {
     return { valid: false, error: 'Name cannot be empty' };
   }
 
+  if (name.includes('/')) {
+    return { valid: false, error: 'Name cannot contain "/"' };
+  }
+
   if (name.startsWith('-')) {
     return { valid: false, error: 'Name cannot start with a hyphen' };
   }
 
-  if (!/^[a-zA-Z0-9_.-]+$/.test(name)) {
-    return { valid: false, error: 'Name can only contain letters, numbers, underscores, hyphens, and periods' };
-  }
-
-  if (name.includes('..')) {
-    return { valid: false, error: 'Name cannot contain ".."' };
-  }
-
-  if (name.length > 255) {
-    return { valid: false, error: 'Name is too long (max 255 characters)' };
+  if (name.length > MAX_DATASET_NAME_LENGTH) {
+    return {
+      valid: false,
+      error: `Name is too long (max ${MAX_DATASET_NAME_LENGTH} characters)`,
+    };
   }
 
   return { valid: true };

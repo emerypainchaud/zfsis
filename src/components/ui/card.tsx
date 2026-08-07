@@ -8,8 +8,11 @@ const Card = React.forwardRef<
 >(({ className, ...props }, ref) => (
   <div
     ref={ref}
+    // Pigeon's `Card.svelte`: the mantle plane, a surface0 hairline, 10px
+    // radius, clipped. No shadow - depth here comes from the plane it sits on
+    // (`base`) being LIGHTER than the card, not from a drop shadow.
     className={cn(
-      "rounded-xl border bg-card text-card-foreground transition-all duration-200",
+      "flex flex-col overflow-hidden rounded-[10px] border border-surface0 bg-mantle text-card-foreground transition-colors duration-token",
       className
     )}
     {...props}
@@ -23,7 +26,11 @@ const CardHeader = React.forwardRef<
 >(({ className, ...props }, ref) => (
   <div
     ref={ref}
-    className={cn("flex flex-col space-y-1.5 p-6", className)}
+    // Pigeon's `.card-header`: 12px top / 16px sides / 0 bottom - the body
+    // owns the gap below it. A column, because shadcn's header carries the
+    // description as well as the title; a caller wanting the title-and-actions
+    // row pigeon draws puts `flex-row justify-between` on it.
+    className={cn("flex shrink-0 flex-col gap-sp-1 px-sp-4 pt-sp-3", className)}
     {...props}
   />
 ))
@@ -36,7 +43,8 @@ const CardTitle = React.forwardRef<
   <div
     ref={ref}
     className={cn(
-      "text-2xl font-semibold leading-none tracking-tight",
+      // Pigeon's `.card-title`: a structural micro-label, not a headline.
+      "text-[0.75rem] font-bold uppercase leading-none tracking-[0.06em] text-overlay0",
       className
     )}
     {...props}
@@ -50,7 +58,7 @@ const CardDescription = React.forwardRef<
 >(({ className, ...props }, ref) => (
   <div
     ref={ref}
-    className={cn("text-sm text-muted-foreground", className)}
+    className={cn("text-fs-xs normal-case tracking-normal text-overlay0", className)}
     {...props}
   />
 ))
@@ -60,7 +68,12 @@ const CardContent = React.forwardRef<
   HTMLDivElement,
   React.HTMLAttributes<HTMLDivElement>
 >(({ className, ...props }, ref) => (
-  <div ref={ref} className={cn("p-6 pt-0", className)} {...props} />
+  <div
+    ref={ref}
+    // 12px top / 16px sides / 16px bottom, and the flexible member of the card.
+    className={cn("min-h-0 flex-1 px-sp-4 pb-sp-4 pt-sp-3", className)}
+    {...props}
+  />
 ))
 CardContent.displayName = "CardContent"
 
@@ -70,7 +83,10 @@ const CardFooter = React.forwardRef<
 >(({ className, ...props }, ref) => (
   <div
     ref={ref}
-    className={cn("flex items-center p-6 pt-0", className)}
+    className={cn(
+      "flex shrink-0 items-center gap-sp-2 border-t border-surface0 px-sp-4 py-sp-3",
+      className
+    )}
     {...props}
   />
 ))

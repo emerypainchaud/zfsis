@@ -4,6 +4,7 @@ use std::process::Command;
 use std::thread;
 use std::time::Duration;
 use crate::error::{AppError, Result};
+use crate::fsops::paths::MountTable;
 
 /// ZFS binary path - configurable via environment variable or default location
 pub const ZFS_BIN: &str = match option_env!("ZFS_BIN_PATH") {
@@ -17,6 +18,16 @@ pub const ZPOOL_BIN: &str = match option_env!("ZPOOL_BIN_PATH") {
     None => "/usr/local/zfs/bin/zpool",
 };
 
+/// Maximum length of a full dataset path (and of any single component)
+const MAX_DATASET_PATH_LEN: usize = 255;
+
+/// Deepest a dataset may sit below the pool: `pool/group/project/partition`.
+///
+/// The studio layout is exactly three rungs and a partition is the floor of it -
+/// the thing an editor mounts and writes files into, not a container. ZFS itself
+/// would happily nest forever, so the cap lives here.
+const MAX_DATASET_DEPTH: usize = 3;
+
 /// Maximum retries for transient ZFS command failures
 const MAX_RETRIES: u32 = 3;
 /// Base delay between retries in milliseconds
@@ -29,7 +40,7 @@ pub fn validate_pool_name(name: &str) -> Result<()> {
     validate_dataset_name(name)
 }
 
-fn validate_dataset_name(name: &str) -> Result<()> {
+pub fn validate_dataset_name(name: &str) -> Result<()> {
     if name.is_empty() {
         return Err(AppError::Io("Dataset name cannot be empty".to_string()));
     }
@@ -59,23 +70,56 @@ fn validate_dataset_name(name: &str) -> Result<()> {
     }
 
     // Reasonable length limit
-    if name.len() > 255 {
-        return Err(AppError::Io("Dataset name is too long (max 255 characters)".to_string()));
+    if name.len() > MAX_DATASET_PATH_LEN {
+        return Err(AppError::Io(format!(
+            "Dataset name is too long (max {MAX_DATASET_PATH_LEN} characters)"
+        )));
     }
 
     Ok(())
 }
 
-/// Validate a full dataset path (pool/project or pool/project/partition)
-fn validate_dataset_path(path: &str) -> Result<()> {
+/// Validate a full dataset path of arbitrary depth (`pool`, `pool/project`,
+/// `pool/2025/PROJECT/PARTITION`, ...)
+pub fn validate_dataset_path(path: &str) -> Result<()> {
     if path.is_empty() {
         return Err(AppError::Io("Dataset path cannot be empty".to_string()));
+    }
+
+    // ZFS caps the *whole* path, not just each component - a deep hierarchy can blow
+    // the limit while every individual name is well within it.
+    if path.len() > MAX_DATASET_PATH_LEN {
+        return Err(AppError::Io(format!(
+            "Dataset path is too long (max {MAX_DATASET_PATH_LEN} characters)"
+        )));
     }
 
     for part in path.split('/') {
         validate_dataset_name(part)?;
     }
 
+    Ok(())
+}
+
+/// How many segments below the pool a dataset path sits. The pool itself is 0,
+/// `tank/SFX` is 1, `tank/2026/TCOTS/TCOTS_render` is 3.
+pub fn dataset_depth(path: &str) -> usize {
+    path.split('/').filter(|part| !part.is_empty()).count().saturating_sub(1)
+}
+
+/// Reject a dataset that would sit deeper than the studio hierarchy allows.
+///
+/// Applied to the path about to be created rather than to the parent, so the
+/// message can name the offender. Existing over-deep datasets (created before the
+/// cap, or from the CLI) still list and still mount - only *creation* is barred.
+pub fn validate_dataset_depth(path: &str) -> Result<()> {
+    let depth = dataset_depth(path);
+    if depth > MAX_DATASET_DEPTH {
+        return Err(AppError::Io(format!(
+            "Partitions cannot contain nested datasets - max depth is group/project/partition. \
+             '{path}' would sit {depth} levels below the pool (limit {MAX_DATASET_DEPTH})."
+        )));
+    }
     Ok(())
 }
 
@@ -93,6 +137,7 @@ pub fn dataset_exists(dataset_path: &str) -> bool {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Pool {
     pub name: String,
     pub size: u64,
@@ -102,6 +147,7 @@ pub struct Pool {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Dataset {
     pub name: String,
     pub full_path: String,
@@ -110,30 +156,39 @@ pub struct Dataset {
     pub available: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Project {
+/// A dataset and its descendants.
+///
+/// The hierarchy is arbitrary depth: a pool can hold year groups
+/// (`tank/2025/HEATED_RIVALRY/HR_media`) next to root-level global partitions
+/// (`tank/SFX`). Role (group / project / partition / global) is derived by the
+/// frontend from the shape of the tree, never stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DatasetNode {
     pub name: String,
     pub full_path: String,
     pub mountpoint: String,
     pub used: u64,
     pub available: u64,
-    pub partition_count: usize,
+    pub mounted: bool,
+    pub children: Vec<DatasetNode>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Partition {
-    pub name: String,
-    pub full_path: String,
-    pub mountpoint: String,
-    pub used: u64,
-    pub available: u64,
-}
-
-/// Parse a ZFS size string (e.g., "1G", "512M", "100K") to bytes
+/// Parse a ZFS size value to bytes.
+///
+/// The `zfs`/`zpool` commands are invoked with `-p` (parseable) so sizes arrive as
+/// exact byte counts, which are parsed directly without float rounding. The
+/// human-readable suffix form (e.g., "1G", "512M", "100K") is still handled as a
+/// fallback for robustness.
 pub(crate) fn parse_size(s: &str) -> u64 {
     let s = s.trim();
     if s == "-" || s.is_empty() {
         return 0;
+    }
+
+    // Exact byte count (from `-p` output) - parse directly to avoid precision loss
+    if let Ok(bytes) = s.parse::<u64>() {
+        return bytes;
     }
 
     let multiplier = match s.chars().last() {
@@ -151,7 +206,7 @@ pub(crate) fn parse_size(s: &str) -> u64 {
     (num * multiplier as f64) as u64
 }
 
-fn run_zfs_command(args: &[&str]) -> Result<String> {
+pub(crate) fn run_zfs_command(args: &[&str]) -> Result<String> {
     let output = Command::new(ZFS_BIN)
         .args(args)
         .output()
@@ -188,11 +243,20 @@ pub(crate) fn is_transient_error(stderr: &str) -> bool {
     stderr.contains("try again")
 }
 
-fn run_sudo_command(password: &str, cmd: &str, args: &[&str]) -> Result<String> {
+/// Run a command under `sudo -S`, feeding the password on stdin.
+///
+/// This is the single shared entry point for privileged command execution across
+/// the app (ZFS operations, icon/Finder attribute changes, scrubs). It retries
+/// transient failures with exponential backoff and maps an authentication failure
+/// to [`AppError::InvalidCredentials`].
+///
+/// `cmd` must be an absolute path to the binary to run.
+pub fn run_sudo_command(password: &str, cmd: &str, args: &[&str]) -> Result<String> {
     run_sudo_command_with_retry(password, cmd, args, MAX_RETRIES)
 }
 
-fn run_sudo_command_with_retry(password: &str, cmd: &str, args: &[&str], max_retries: u32) -> Result<String> {
+/// Same as [`run_sudo_command`] but with a caller-controlled retry count.
+pub fn run_sudo_command_with_retry(password: &str, cmd: &str, args: &[&str], max_retries: u32) -> Result<String> {
     use std::io::Write;
     use std::process::Stdio;
 
@@ -205,7 +269,7 @@ fn run_sudo_command_with_retry(password: &str, cmd: &str, args: &[&str], max_ret
             thread::sleep(Duration::from_millis(delay));
         }
 
-        let mut child = match Command::new("/usr/bin/sudo")
+        let mut child = match Command::new(crate::bins::SUDO_BIN)
             .arg("-S")
             .arg(cmd)
             .args(args)
@@ -262,7 +326,8 @@ fn run_sudo_command_with_retry(password: &str, cmd: &str, args: &[&str], max_ret
 
 #[tauri::command]
 pub fn list_pools() -> Result<Vec<Pool>> {
-    let output = run_zpool_command(&["list", "-H", "-o", "name,size,alloc,free,health"])?;
+    // -p: exact byte counts (parseable output) instead of rounded human-readable sizes
+    let output = run_zpool_command(&["list", "-H", "-p", "-o", "name,size,alloc,free,health"])?;
 
     let pools: Vec<Pool> = output
         .lines()
@@ -282,123 +347,188 @@ pub fn list_pools() -> Result<Vec<Pool>> {
     Ok(pools)
 }
 
+/// Is `path` strictly below `ancestor` in the dataset hierarchy?
+///
+/// The `/` boundary check is what keeps `tank/HEATED_RIVALRY_OLD` from being treated
+/// as a child of `tank/HEATED_RIVALRY`.
+fn is_descendant_path(ancestor: &str, path: &str) -> bool {
+    path.len() > ancestor.len()
+        && path.starts_with(ancestor)
+        && path.as_bytes()[ancestor.len()] == b'/'
+}
+
+/// Build the dataset tree for a pool from raw
+/// `zfs list -H -p -o name,used,avail,mountpoint,mounted` output.
+///
+/// Split out from [`get_dataset_tree`] so the tree assembly can be unit tested
+/// without a ZFS install.
+pub(crate) fn build_dataset_tree(pool: &str, output: &str) -> Result<DatasetNode> {
+    let child_prefix = format!("{pool}/");
+    let mut rows: Vec<DatasetNode> = Vec::new();
+
+    for line in output.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+
+        let parts: Vec<&str> = line.split('\t').collect();
+        let full_path = parts.first().unwrap_or(&"").trim().to_string();
+
+        // Ignore anything that is not the pool or one of its descendants
+        if full_path != pool && !full_path.starts_with(&child_prefix) {
+            continue;
+        }
+
+        let name = full_path.rsplit('/').next().unwrap_or(&full_path).to_string();
+
+        rows.push(DatasetNode {
+            name,
+            full_path,
+            mountpoint: parts.get(3).unwrap_or(&"").trim().to_string(),
+            used: parse_size(parts.get(1).unwrap_or(&"0")),
+            available: parse_size(parts.get(2).unwrap_or(&"0")),
+            mounted: parts.get(4).unwrap_or(&"no").trim().eq_ignore_ascii_case("yes"),
+            children: Vec::new(),
+        });
+    }
+
+    // `zfs list -r` already emits a depth-first walk, but sorting by path *segments*
+    // makes the stack walk below independent of the listing order. A plain string
+    // sort would not: `tank/2025-old` sorts between `tank/2025` and `tank/2025/A`
+    // because '-' < '/', which would close the 2025 subtree too early.
+    rows.sort_by(|a, b| a.full_path.split('/').cmp(b.full_path.split('/')));
+
+    let mut rows = rows.into_iter();
+    let root = rows
+        .next()
+        .filter(|node| node.full_path == pool)
+        .ok_or_else(|| AppError::DatasetNotFound(pool.to_string()))?;
+
+    // `stack` holds the chain of datasets whose subtree is still open; the last entry
+    // is the parent of whatever comes next.
+    let mut stack: Vec<DatasetNode> = vec![root];
+
+    for node in rows {
+        // Close every open subtree the new dataset does not belong to
+        while stack.len() > 1
+            && !stack
+                .last()
+                .is_some_and(|open| is_descendant_path(&open.full_path, &node.full_path))
+        {
+            close_subtree(&mut stack);
+        }
+
+        if let Some(parent) = stack.last() {
+            let expected = node.full_path.rsplit_once('/').map_or("", |(head, _)| head);
+            if parent.full_path != expected {
+                // An intermediate dataset was filtered out of the listing (or the
+                // pool was renamed mid-listing); attach to the nearest known ancestor
+                // rather than dropping the dataset from the tree entirely.
+                warn!(
+                    "Dataset {} has no listed parent {expected}, attaching under {}",
+                    node.full_path, parent.full_path
+                );
+            }
+        }
+
+        stack.push(node);
+    }
+
+    while stack.len() > 1 {
+        close_subtree(&mut stack);
+    }
+
+    stack
+        .pop()
+        .ok_or_else(|| AppError::DatasetNotFound(pool.to_string()))
+}
+
+/// Pop the deepest open dataset and file it under its parent.
+fn close_subtree(stack: &mut Vec<DatasetNode>) {
+    let Some(finished) = stack.pop() else {
+        return;
+    };
+    if let Some(parent) = stack.last_mut() {
+        parent.children.push(finished);
+    }
+}
+
+/// Get the full dataset hierarchy under a pool in a single `zfs` invocation.
+///
+/// This is the *only* listing the main view needs. It replaced a per-project list
+/// plus a partition-count spawn per project plus a separate mount-status sweep -
+/// one process instead of N+2, which matters most right after a sleep/wake when
+/// every view refreshes at once. It is also the single source of `mounted`, so no
+/// second call can disagree with the tree it is drawn next to.
 #[tauri::command]
-pub fn list_projects(pool: String) -> Result<Vec<Project>> {
-    // List datasets one level deep under the pool
+pub fn get_dataset_tree(pool: String) -> Result<DatasetNode> {
+    // Validate input
+    validate_pool_name(&pool)?;
+
+    // -p: exact byte counts; -r: the whole hierarchy, at any depth
     let output = run_zfs_command(&[
         "list",
         "-H",
-        "-o",
-        "name,used,avail,mountpoint",
+        "-p",
         "-r",
-        "-d",
-        "1",
+        "-o",
+        "name,used,avail,mountpoint,mounted",
         &pool,
     ])?;
 
-    let mut projects: Vec<Project> = Vec::new();
-
-    for line in output.lines() {
-        if line.is_empty() {
-            continue;
-        }
-
-        let parts: Vec<&str> = line.split('\t').collect();
-        let full_path = parts.first().unwrap_or(&"").to_string();
-
-        // Skip the pool itself
-        if full_path == pool {
-            continue;
-        }
-
-        let name = full_path
-            .strip_prefix(&format!("{pool}/"))
-            .unwrap_or(&full_path)
-            .to_string();
-
-        // Count partitions (sub-datasets)
-        let partition_count = count_partitions(&full_path).unwrap_or(0);
-
-        projects.push(Project {
-            name,
-            full_path: full_path.clone(),
-            mountpoint: parts.get(3).unwrap_or(&"").to_string(),
-            used: parse_size(parts.get(1).unwrap_or(&"0")),
-            available: parse_size(parts.get(2).unwrap_or(&"0")),
-            partition_count,
-        });
-    }
-
-    Ok(projects)
+    build_dataset_tree(&pool, &output)
 }
 
-fn count_partitions(project_path: &str) -> Result<usize> {
-    let output = run_zfs_command(&["list", "-H", "-o", "name", "-r", "-d", "1", project_path])?;
-
-    // Subtract 1 to exclude the project itself
-    let count = output.lines().filter(|l| !l.is_empty()).count();
-    Ok(if count > 0 { count - 1 } else { 0 })
+/// `zfs create` arguments for a new dataset.
+///
+/// Split out so the mount policy can be asserted without a pool: every dataset this
+/// app creates is born `canmount=noauto`, because the openzfsonosx boot daemons mount
+/// whatever they can before the app is running and a policy that lives only in our
+/// mount commands is one the machine ignores at boot.
+///
+/// Deliberately not `-p`: the hierarchy is created one level at a time by the UI, so
+/// there are never intermediate parents to create - and an intermediate dataset
+/// created by `-p` does NOT inherit the `-o` properties, which would silently leave a
+/// year group mounting itself at boot.
+fn create_dataset_args(dataset_path: &str) -> Vec<String> {
+    vec![
+        "create".to_string(),
+        "-o".to_string(),
+        crate::commands::hygiene::NOAUTO_PROPERTY.to_string(),
+        dataset_path.to_string(),
+    ]
 }
 
+/// Create a dataset anywhere in the hierarchy (year group, project, partition or
+/// root-level global partition - they are all just datasets).
 #[tauri::command]
-pub fn list_partitions(project_path: String) -> Result<Vec<Partition>> {
-    let output = run_zfs_command(&[
-        "list",
-        "-H",
-        "-o",
-        "name,used,avail,mountpoint",
-        "-r",
-        "-d",
-        "1",
-        &project_path,
-    ])?;
-
-    let mut partitions: Vec<Partition> = Vec::new();
-
-    for line in output.lines() {
-        if line.is_empty() {
-            continue;
-        }
-
-        let parts: Vec<&str> = line.split('\t').collect();
-        let full_path = parts.first().unwrap_or(&"").to_string();
-
-        // Skip the project itself
-        if full_path == project_path {
-            continue;
-        }
-
-        let name = full_path
-            .rsplit('/')
-            .next()
-            .unwrap_or(&full_path)
-            .to_string();
-
-        partitions.push(Partition {
-            name,
-            full_path: full_path.clone(),
-            mountpoint: parts.get(3).unwrap_or(&"").to_string(),
-            used: parse_size(parts.get(1).unwrap_or(&"0")),
-            available: parse_size(parts.get(2).unwrap_or(&"0")),
-        });
-    }
-
-    Ok(partitions)
-}
-
-#[tauri::command]
-pub async fn create_project(pool: String, name: String) -> Result<Project> {
+pub async fn create_dataset(parent_path: String, name: String) -> Result<DatasetNode> {
     use crate::commands::keychain::get_password;
 
-    // Validate inputs
-    validate_dataset_name(&pool)?;
+    // Validate inputs, including the length of the combined path
+    validate_dataset_path(&parent_path)?;
     validate_dataset_name(&name)?;
+    let dataset_path = format!("{parent_path}/{name}");
+    validate_dataset_path(&dataset_path)?;
+    // The hierarchy is capped at group/project/partition, and the check belongs
+    // here rather than in the dialog: the command is reachable from anywhere.
+    validate_dataset_depth(&dataset_path)?;
 
     let password = get_password()?;
-    let dataset_path = format!("{pool}/{name}");
 
-    // Create the dataset
-    run_sudo_command(&password, ZFS_BIN, &["create", &dataset_path])?;
+    // Create the dataset, and create it `noauto` (see `hygiene::NOAUTO_PROPERTY`): a
+    // reboot or an import must bring up `/Volumes/<pool>` and nothing else.
+    let create_args = create_dataset_args(&dataset_path);
+    run_sudo_command(
+        &password,
+        ZFS_BIN,
+        &create_args.iter().map(String::as_str).collect::<Vec<&str>>(),
+    )?;
+
+    // `noauto` means `zfs create` does NOT mount it, so the mount is explicit here.
+    // Net effect for the person who just made a project: unchanged - it is mounted and
+    // ready. What changed is that nothing brings it back by itself tomorrow morning.
+    run_sudo_command(&password, ZFS_BIN, &["mount", &dataset_path])?;
 
     // Get the mountpoint
     let mountpoint_output = run_zfs_command(&["get", "-H", "-o", "value", "mountpoint", &dataset_path])?;
@@ -408,48 +538,24 @@ pub async fn create_project(pool: String, name: String) -> Result<Project> {
     // This is intentional for Avid/media workflows where multiple users and applications
     // need full read/write access to project files. ZFS datasets are typically mounted
     // with root ownership, so this ensures the current user can access the content.
-    run_sudo_command(&password, "/bin/chmod", &["777", &mountpoint])?;
+    run_sudo_command(&password, crate::bins::CHMOD_BIN, &["777", &mountpoint])?;
 
-    Ok(Project {
+    // A brand new mountpoint is a brand new volume as far as macOS is concerned:
+    // Spotlight starts indexing it and Finder has nowhere to put trashed files until
+    // `.Trashes` exists. Never fatal - the dataset itself is already created.
+    crate::commands::hygiene::ensure_hygiene_best_effort(
+        &password,
+        std::slice::from_ref(&mountpoint),
+    );
+
+    Ok(DatasetNode {
         name,
         full_path: dataset_path,
         mountpoint,
         used: 0,
         available: 0,
-        partition_count: 0,
-    })
-}
-
-#[tauri::command]
-pub async fn create_partition(project_path: String, name: String) -> Result<Partition> {
-    use crate::commands::keychain::get_password;
-
-    // Validate inputs
-    validate_dataset_path(&project_path)?;
-    validate_dataset_name(&name)?;
-
-    let password = get_password()?;
-    let dataset_path = format!("{project_path}/{name}");
-
-    // Create the dataset
-    run_sudo_command(&password, ZFS_BIN, &["create", &dataset_path])?;
-
-    // Get the mountpoint
-    let mountpoint_output = run_zfs_command(&["get", "-H", "-o", "value", "mountpoint", &dataset_path])?;
-    let mountpoint = mountpoint_output.trim().to_string();
-
-    // Set permissions to 777 (rwx for all users)
-    // This is intentional for Avid/media workflows where multiple users and applications
-    // need full read/write access to project files. ZFS datasets are typically mounted
-    // with root ownership, so this ensures the current user can access the content.
-    run_sudo_command(&password, "/bin/chmod", &["777", &mountpoint])?;
-
-    Ok(Partition {
-        name,
-        full_path: dataset_path,
-        mountpoint,
-        used: 0,
-        available: 0,
+        mounted: true,
+        children: Vec::new(),
     })
 }
 
@@ -472,22 +578,38 @@ pub async fn delete_dataset(dataset_path: String) -> Result<()> {
     Ok(())
 }
 
-#[tauri::command]
-pub async fn rename_dataset(dataset_path: String, new_name: String) -> Result<()> {
-    use crate::commands::keychain::get_password;
+/// The full path a rename lands on: the parent of `dataset_path` plus `new_name`.
+///
+/// The combined path is validated as a whole, not just the two halves. ZFS caps the
+/// *whole* path at 255 bytes, so a legal parent and a legal name can still add up to
+/// a rename that `zfs` refuses - and it refuses it after the sudo prompt, with its own
+/// wording. Checking here keeps the message ours and the prompt unspent.
+fn renamed_dataset_path(dataset_path: &str, new_name: &str) -> Result<String> {
+    validate_dataset_path(dataset_path)?;
+    validate_dataset_name(new_name)?;
 
-    // Validate inputs
-    validate_dataset_path(&dataset_path)?;
-    validate_dataset_name(&new_name)?;
-
-    let password = get_password()?;
-
-    // Build the new full path: take parent path and append new name
-    let parent_path = dataset_path.rsplit_once('/')
+    let parent_path = dataset_path
+        .rsplit_once('/')
         .map(|(parent, _)| parent)
         .ok_or_else(|| AppError::Io("Invalid dataset path".to_string()))?;
 
     let new_path = format!("{parent_path}/{new_name}");
+    validate_dataset_path(&new_path)?;
+    // A rename keeps the parent, so this can only fail on a dataset that was already
+    // too deep - but it costs nothing to say so before renaming it
+    validate_dataset_depth(&new_path)?;
+
+    Ok(new_path)
+}
+
+#[tauri::command]
+pub async fn rename_dataset(dataset_path: String, new_name: String) -> Result<()> {
+    use crate::commands::keychain::get_password;
+
+    // Validate inputs, including the path the rename actually lands on
+    let new_path = renamed_dataset_path(&dataset_path, &new_name)?;
+
+    let password = get_password()?;
 
     // Rename the dataset using zfs rename
     run_sudo_command(
@@ -507,6 +629,7 @@ pub fn get_dataset_info(dataset_path: String) -> Result<Dataset> {
     let output = run_zfs_command(&[
         "list",
         "-H",
+        "-p",
         "-o",
         "name,used,avail,mountpoint",
         &dataset_path,
@@ -544,7 +667,24 @@ pub async fn mount_dataset(dataset_path: String) -> Result<()> {
         &["mount", &dataset_path],
     )?;
 
+    apply_hygiene_after_mount(&password, &dataset_path, false);
+
     Ok(())
+}
+
+/// Re-apply volume hygiene to whatever just came up.
+///
+/// The mountpoints are read back from ZFS rather than assumed: a mount can be a no-op
+/// (already mounted) or partial (some children failed), and only what is actually
+/// mounted can be written to. Failures are logged, never propagated - the mount itself
+/// succeeded.
+fn apply_hygiene_after_mount(password: &str, dataset_path: &str, recursive: bool) {
+    use crate::commands::hygiene;
+
+    match MountTable::load_for(dataset_path, recursive).map(|t| t.mounted_mountpoints()) {
+        Ok(mountpoints) => hygiene::ensure_hygiene_best_effort(password, &mountpoints),
+        Err(e) => warn!("Could not list mountpoints of {dataset_path} for hygiene: {e}"),
+    }
 }
 
 #[tauri::command]
@@ -565,19 +705,18 @@ pub async fn unmount_dataset(dataset_path: String) -> Result<()> {
     Ok(())
 }
 
+/// Mount a dataset and everything below it.
 #[tauri::command]
-pub async fn mount_project_recursive(pool: String, project: String) -> Result<()> {
+pub async fn mount_recursive(dataset_path: String) -> Result<()> {
     use crate::commands::keychain::get_password;
 
-    // Validate inputs
-    validate_dataset_name(&pool)?;
-    validate_dataset_name(&project)?;
+    // Validate input
+    validate_dataset_path(&dataset_path)?;
 
     let password = get_password()?;
-    let project_path = format!("{pool}/{project}");
 
-    // Mount all datasets under this project
-    let output = run_zfs_command(&["list", "-H", "-r", "-o", "name", &project_path])?;
+    // Mount all datasets under this one
+    let output = run_zfs_command(&["list", "-H", "-r", "-o", "name", &dataset_path])?;
 
     let mut failed_datasets: Vec<String> = Vec::new();
     for line in output.lines() {
@@ -595,6 +734,10 @@ pub async fn mount_project_recursive(pool: String, project: String) -> Result<()
         }
     }
 
+    // One hygiene pass over everything that ended up mounted, rather than one per
+    // dataset: five sudo processes for the whole subtree instead of five per dataset
+    apply_hygiene_after_mount(&password, &dataset_path, true);
+
     // Report partial failures
     if !failed_datasets.is_empty() {
         return Err(AppError::ZfsCommand(format!(
@@ -607,19 +750,18 @@ pub async fn mount_project_recursive(pool: String, project: String) -> Result<()
     Ok(())
 }
 
+/// Unmount a dataset and everything below it.
 #[tauri::command]
-pub async fn unmount_project_recursive(pool: String, project: String) -> Result<()> {
+pub async fn unmount_recursive(dataset_path: String) -> Result<()> {
     use crate::commands::keychain::get_password;
 
-    // Validate inputs
-    validate_dataset_name(&pool)?;
-    validate_dataset_name(&project)?;
+    // Validate input
+    validate_dataset_path(&dataset_path)?;
 
     let password = get_password()?;
-    let project_path = format!("{pool}/{project}");
 
-    // Unmount all datasets under this project (in reverse order - children first)
-    let output = run_zfs_command(&["list", "-H", "-r", "-o", "name", &project_path])?;
+    // Unmount all datasets under this one (in reverse order - children first)
+    let output = run_zfs_command(&["list", "-H", "-r", "-o", "name", &dataset_path])?;
 
     let datasets: Vec<&str> = output.lines().collect();
     let mut failed_datasets: Vec<String> = Vec::new();
@@ -650,8 +792,36 @@ pub async fn unmount_project_recursive(pool: String, project: String) -> Result<
     Ok(())
 }
 
+// The `(pool, project)` recursive commands below are thin wrappers kept so the
+// existing frontend keeps working; they go away once it moves to the path-generic
+// commands above.
+
 #[tauri::command]
 pub async fn reapply_permissions(dataset_path: String) -> Result<()> {
+    use crate::commands::keychain::get_password;
+
+    // One vetted mountpoint, through the same table every other privileged command
+    // uses (which validates `dataset_path` as a side effect)
+    let mountpoint = MountTable::load_for(&dataset_path, false)?
+        .usable_mountpoints()
+        .into_iter()
+        .next()
+        .ok_or_else(|| AppError::ZfsCommand("Dataset has no usable mountpoint".to_string()))?;
+
+    let password = get_password()?;
+
+    // Set permissions to 777 (rwx for all users)
+    // This is intentional for Avid/media workflows where multiple users and applications
+    // need full read/write access to project files. ZFS datasets are typically mounted
+    // with root ownership, so this ensures the current user can access the content.
+    run_sudo_command(&password, crate::bins::CHMOD_BIN, &["777", &mountpoint])?;
+
+    Ok(())
+}
+
+/// Reapply permissions to a dataset and everything below it.
+#[tauri::command]
+pub async fn reapply_permissions_recursive(dataset_path: String) -> Result<()> {
     use crate::commands::keychain::get_password;
 
     // Validate input
@@ -659,52 +829,18 @@ pub async fn reapply_permissions(dataset_path: String) -> Result<()> {
 
     let password = get_password()?;
 
-    // Get mountpoint
-    let mountpoint_output = run_zfs_command(&["get", "-H", "-o", "value", "mountpoint", &dataset_path])?;
-    let mountpoint = mountpoint_output.trim();
-
-    if mountpoint.is_empty() || mountpoint == "-" || mountpoint == "none" {
-        return Err(AppError::ZfsCommand("Dataset is not mounted".to_string()));
-    }
-
-    // Set permissions to 777 (rwx for all users)
-    // This is intentional for Avid/media workflows where multiple users and applications
-    // need full read/write access to project files. ZFS datasets are typically mounted
-    // with root ownership, so this ensures the current user can access the content.
-    run_sudo_command(&password, "/bin/chmod", &["777", mountpoint])?;
-
-    Ok(())
-}
-
-#[tauri::command]
-pub async fn reapply_permissions_recursive(pool: String, project: String) -> Result<()> {
-    use crate::commands::keychain::get_password;
-
-    // Validate inputs
-    validate_dataset_name(&pool)?;
-    validate_dataset_name(&project)?;
-
-    let password = get_password()?;
-    let project_path = format!("{pool}/{project}");
-
-    // Get all datasets under this project
-    let output = run_zfs_command(&["list", "-H", "-r", "-o", "name,mountpoint", &project_path])?;
+    // Every vetted mountpoint under this dataset, from the one `zfs list` parser
+    let mountpoints = MountTable::load_for(&dataset_path, true)?.usable_mountpoints();
 
     // Set permissions to 777 (rwx for all users) on each dataset
     // This is intentional for Avid/media workflows where multiple users and applications
     // need full read/write access to project files. ZFS datasets are typically mounted
     // with root ownership, so this ensures the current user can access the content.
     let mut failed_paths: Vec<String> = Vec::new();
-    for line in output.lines() {
-        let parts: Vec<&str> = line.split('\t').collect();
-        if parts.len() >= 2 {
-            let mountpoint = parts[1].trim();
-            if !mountpoint.is_empty() && mountpoint != "-" && mountpoint != "none" {
-                if let Err(e) = run_sudo_command(&password, "/bin/chmod", &["777", mountpoint]) {
-                    warn!("Failed to set permissions on {mountpoint}: {e}");
-                    failed_paths.push(mountpoint.to_string());
-                }
-            }
+    for mountpoint in &mountpoints {
+        if let Err(e) = run_sudo_command(&password, crate::bins::CHMOD_BIN, &["777", mountpoint]) {
+            warn!("Failed to set permissions on {mountpoint}: {e}");
+            failed_paths.push(mountpoint.clone());
         }
     }
 
@@ -727,6 +863,20 @@ pub fn is_dataset_mounted(dataset_path: String) -> Result<bool> {
 
     let output = run_zfs_command(&["get", "-H", "-o", "value", "mounted", &dataset_path])?;
     Ok(output.trim().to_lowercase() == "yes")
+}
+
+/// Resolve the on-disk mountpoints belonging to a project (the project itself plus
+/// all of its partitions).
+///
+/// Mountpoints are derived from ZFS rather than accepted from the frontend so that
+/// privileged operations (icon files written with `sudo`) can never be pointed at an
+/// arbitrary path.
+pub fn get_project_mountpoints(project_path: &str) -> Result<Vec<String>> {
+    // `MountTable` is the single parser of `zfs list` and the single vetter of a
+    // mountpoint bound for a privileged command. It is strictly stricter than the
+    // hand-rolled filter this replaced (which let `/` and `..` through), and it
+    // validates `project_path` on the way in.
+    Ok(MountTable::load_for(project_path, true)?.usable_mountpoints())
 }
 
 // Pool import commands for auto-import on boot
@@ -785,8 +935,9 @@ pub async fn import_pool(pool: String) -> Result<()> {
     let password = get_password()?;
 
     // Import the pool
-    // -f: Force import (useful if pool was previously in use)
     // -N: Don't mount any filesystems (we'll mount them manually based on saved state)
+    // Note: no -f (force) - force-importing a pool that another system may still have
+    // active risks pool corruption, so a stale hostid must be resolved by the user.
     run_sudo_command(&password, ZPOOL_BIN, &["import", "-N", &pool])?;
 
     Ok(())
@@ -943,6 +1094,15 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_size_exact_bytes() {
+        // `-p` output is an exact byte count and must survive parsing without
+        // float rounding (f64 loses precision above 2^53)
+        assert_eq!(parse_size("1099511627776"), 1024u64 * 1024 * 1024 * 1024);
+        assert_eq!(parse_size("9007199254740993"), 9007199254740993);
+        assert_eq!(parse_size("18014398509481985"), 18014398509481985);
+    }
+
+    #[test]
     fn test_parse_size_decimal() {
         assert_eq!(parse_size("1.5G"), (1.5 * 1024.0 * 1024.0 * 1024.0) as u64);
     }
@@ -999,6 +1159,292 @@ mod tests {
         assert!(validate_dataset_path("tank//project").is_err());
         assert!(validate_dataset_path("/tank/project").is_err());
         assert!(validate_dataset_path("tank/project/").is_err());
+    }
+
+    #[test]
+    fn test_validate_dataset_path_total_length() {
+        // Each component is fine on its own, but the whole path is over the limit
+        let deep = format!("tank/{}/{}", "a".repeat(200), "b".repeat(60));
+        assert!(deep.len() > 255);
+        let result = validate_dataset_path(&deep);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("too long"));
+
+        // Exactly at the limit is still accepted
+        let max_path = format!("tank/{}", "a".repeat(250));
+        assert_eq!(max_path.len(), 255);
+        assert!(validate_dataset_path(&max_path).is_ok());
+    }
+
+    /// Regression: `rename_dataset` validated the old path and the new *name*, and
+    /// never the two put together - so a legal parent plus a legal name could hand
+    /// `zfs rename` a path over the 255-byte cap, after spending the sudo prompt.
+    #[test]
+    fn test_renamed_dataset_path_validates_the_combined_path() {
+        assert_eq!(
+            renamed_dataset_path("tank/2026/TCOTS", "TCOTS_FINAL").unwrap(),
+            "tank/2026/TCOTS_FINAL"
+        );
+
+        // Parent is 240 bytes of legal path, the new name is 60 more
+        let long_parent = format!("tank/{}", "a".repeat(235));
+        let dataset = format!("{long_parent}/old");
+        assert!(validate_dataset_path(&dataset).is_ok());
+        let new_name = "b".repeat(60);
+        assert!(validate_dataset_name(&new_name).is_ok());
+
+        let result = renamed_dataset_path(&dataset, &new_name);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("too long"));
+
+        // A pool root has no parent to rename inside of
+        assert!(renamed_dataset_path("tank", "other").is_err());
+        assert!(renamed_dataset_path("tank/PROJECT", "../escape").is_err());
+    }
+
+    // ==================== Dataset Tree Tests ====================
+
+    /// `zfs list -H -p -r -o name,used,avail,mountpoint,mounted tank` for a pool that
+    /// mixes year groups, deep partitions and root-level global partitions.
+    const TREE_OUTPUT: &str = "\
+tank\t1000\t500\t/Volumes/tank\tyes
+tank/2025\t800\t500\t/Volumes/tank/2025\tyes
+tank/2025/HEATED_RIVALRY\t600\t500\t/Volumes/tank/2025/HEATED_RIVALRY\tyes
+tank/2025/HEATED_RIVALRY/HR_avid\t200\t500\t/Volumes/tank/2025/HEATED_RIVALRY/HR_avid\tno
+tank/2025/HEATED_RIVALRY/HR_media\t400\t500\t/Volumes/tank/2025/HEATED_RIVALRY/HR_media\tyes
+tank/2025/HEATED_RIVALRY/HR_media/dailies\t100\t500\t/Volumes/tank/2025/HEATED_RIVALRY/HR_media/dailies\tyes
+tank/2026\t100\t500\t/Volumes/tank/2026\tyes
+tank/2026/TCOTS\t50\t500\t/Volumes/tank/2026/TCOTS\tyes
+tank/SFX\t60\t500\t/Volumes/tank/SFX\tyes
+tank/TRANSFERT\t10\t500\t-\tno
+";
+
+    fn child<'a>(node: &'a DatasetNode, name: &str) -> &'a DatasetNode {
+        node.children
+            .iter()
+            .find(|c| c.name == name)
+            .unwrap_or_else(|| panic!("{} has no child {name}", node.full_path))
+    }
+
+    #[test]
+    fn test_build_dataset_tree_root() {
+        let tree = build_dataset_tree("tank", TREE_OUTPUT).unwrap();
+
+        assert_eq!(tree.name, "tank");
+        assert_eq!(tree.full_path, "tank");
+        assert_eq!(tree.mountpoint, "/Volumes/tank");
+        assert_eq!(tree.used, 1000);
+        assert_eq!(tree.available, 500);
+        assert!(tree.mounted);
+
+        // Year groups and root-level global partitions live side by side
+        let names: Vec<&str> = tree.children.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["2025", "2026", "SFX", "TRANSFERT"]);
+    }
+
+    #[test]
+    fn test_build_dataset_tree_nests_year_groups_and_deep_partitions() {
+        let tree = build_dataset_tree("tank", TREE_OUTPUT).unwrap();
+
+        let project = child(child(&tree, "2025"), "HEATED_RIVALRY");
+        assert_eq!(project.full_path, "tank/2025/HEATED_RIVALRY");
+
+        let names: Vec<&str> = project.children.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["HR_avid", "HR_media"]);
+
+        // Partitions can themselves have children - depth is not capped
+        let dailies = child(child(project, "HR_media"), "dailies");
+        assert_eq!(dailies.full_path, "tank/2025/HEATED_RIVALRY/HR_media/dailies");
+        assert!(dailies.children.is_empty());
+    }
+
+    #[test]
+    fn test_build_dataset_tree_root_level_leaves() {
+        let tree = build_dataset_tree("tank", TREE_OUTPUT).unwrap();
+
+        let sfx = child(&tree, "SFX");
+        assert!(sfx.children.is_empty());
+        assert_eq!(sfx.used, 60);
+        assert!(sfx.mounted);
+
+        // An unmounted dataset reports no mountpoint
+        let transfert = child(&tree, "TRANSFERT");
+        assert!(!transfert.mounted);
+        assert_eq!(transfert.mountpoint, "-");
+    }
+
+    #[test]
+    fn test_build_dataset_tree_flat_two_level_pool() {
+        // The pre-hierarchy layout must still build identically
+        let output = "\
+tank\t1000\t500\t/Volumes/tank\tyes
+tank/PROJECT\t600\t500\t/Volumes/tank/PROJECT\tyes
+tank/PROJECT/MEDIA\t400\t500\t/Volumes/tank/PROJECT/MEDIA\tyes
+";
+        let tree = build_dataset_tree("tank", output).unwrap();
+
+        assert_eq!(tree.children.len(), 1);
+        let project = child(&tree, "PROJECT");
+        assert_eq!(project.children.len(), 1);
+        assert_eq!(child(project, "MEDIA").full_path, "tank/PROJECT/MEDIA");
+    }
+
+    #[test]
+    fn test_build_dataset_tree_sibling_sorting_between_parent_and_children() {
+        // A plain string sort puts `tank/2025-old` between `tank/2025` and its
+        // children ('-' < '/'), which would close the 2025 subtree too early
+        let output = "\
+tank\t1000\t500\t/Volumes/tank\tyes
+tank/2025\t800\t500\t/Volumes/tank/2025\tyes
+tank/2025-old\t10\t500\t/Volumes/tank/2025-old\tyes
+tank/2025/PROJECT\t600\t500\t/Volumes/tank/2025/PROJECT\tyes
+";
+        let tree = build_dataset_tree("tank", output).unwrap();
+
+        let names: Vec<&str> = tree.children.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["2025", "2025-old"]);
+        assert_eq!(child(&tree, "2025").children.len(), 1);
+        assert!(child(&tree, "2025-old").children.is_empty());
+    }
+
+    #[test]
+    fn test_build_dataset_tree_prefix_sibling_is_not_a_child() {
+        let output = "\
+tank\t1000\t500\t/Volumes/tank\tyes
+tank/HEATED_RIVALRY\t600\t500\t/Volumes/tank/HEATED_RIVALRY\tyes
+tank/HEATED_RIVALRY_OLD\t100\t500\t/Volumes/tank/HEATED_RIVALRY_OLD\tyes
+";
+        let tree = build_dataset_tree("tank", output).unwrap();
+
+        assert_eq!(tree.children.len(), 2);
+        assert!(child(&tree, "HEATED_RIVALRY").children.is_empty());
+    }
+
+    #[test]
+    fn test_build_dataset_tree_ignores_other_pools() {
+        let output = "\
+tank\t1000\t500\t/Volumes/tank\tyes
+tankard\t1000\t500\t/Volumes/tankard\tyes
+tankard/PROJECT\t10\t500\t/Volumes/tankard/PROJECT\tyes
+tank/PROJECT\t600\t500\t/Volumes/tank/PROJECT\tyes
+";
+        let tree = build_dataset_tree("tank", output).unwrap();
+
+        let names: Vec<&str> = tree.children.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["PROJECT"]);
+    }
+
+    #[test]
+    fn test_build_dataset_tree_skips_blank_lines() {
+        let output = "tank\t1000\t500\t/Volumes/tank\tyes\n\ntank/SFX\t60\t500\t/Volumes/tank/SFX\tyes\n";
+        let tree = build_dataset_tree("tank", output).unwrap();
+        assert_eq!(tree.children.len(), 1);
+    }
+
+    #[test]
+    fn test_build_dataset_tree_empty_output() {
+        assert!(build_dataset_tree("tank", "").is_err());
+    }
+
+    #[test]
+    fn test_build_dataset_tree_missing_pool_row() {
+        // Descendants without the pool row itself is not a usable tree
+        let output = "tank/PROJECT\t600\t500\t/Volumes/tank/PROJECT\tyes\n";
+        assert!(build_dataset_tree("tank", output).is_err());
+    }
+
+    #[test]
+    fn test_build_dataset_tree_orphan_attaches_to_nearest_ancestor() {
+        // The intermediate `tank/2025` row is missing - the dataset must still show up
+        let output = "\
+tank\t1000\t500\t/Volumes/tank\tyes
+tank/2025/PROJECT\t600\t500\t/Volumes/tank/2025/PROJECT\tyes
+";
+        let tree = build_dataset_tree("tank", output).unwrap();
+
+        assert_eq!(tree.children.len(), 1);
+        assert_eq!(tree.children[0].full_path, "tank/2025/PROJECT");
+    }
+
+    #[test]
+    fn test_dataset_depth() {
+        assert_eq!(dataset_depth("tank"), 0);
+        assert_eq!(dataset_depth("tank/SFX"), 1);
+        assert_eq!(dataset_depth("tank/2026/TCOTS"), 2);
+        assert_eq!(dataset_depth("tank/2026/TCOTS/TCOTS_render"), 3);
+        // A stray trailing slash must not invent a level
+        assert_eq!(dataset_depth("tank/2026/"), 1);
+    }
+
+    /// Drift alarm for a constant that exists twice.
+    ///
+    /// `MAX_DATASET_DEPTH` is mirrored in `src/lib/types.ts`, where the frontend uses
+    /// it to decide whether a node may hold children (`canHoldDatasets`). There is a
+    /// matching test on that side pinning the same literal. Shipping a capability
+    /// payload just to carry one integer is not worth it, but the two silently
+    /// disagreeing is: the UI would offer a "New partition" button on something this
+    /// command then refuses to create.
+    #[test]
+    fn test_max_dataset_depth_matches_the_frontend() {
+        assert_eq!(
+            MAX_DATASET_DEPTH, 3,
+            "MAX_DATASET_DEPTH is mirrored in src/lib/types.ts - change both or neither"
+        );
+    }
+
+    /// Every dataset this app creates is born `canmount=noauto`: an import or a reboot
+    /// must yield `/Volumes/<pool>` and nothing else.
+    #[test]
+    fn test_create_dataset_never_asks_for_a_dataset_that_mounts_itself() {
+        assert_eq!(
+            create_dataset_args("tank/2026/TCOTS"),
+            vec!["create", "-o", "canmount=noauto", "tank/2026/TCOTS"]
+        );
+
+        // `-p` is deliberately absent: an intermediate parent created by `-p` does not
+        // inherit `-o`, and would come back on its own at the next boot
+        assert!(!create_dataset_args("tank/2026/TCOTS").iter().any(|arg| arg == "-p"));
+    }
+
+    #[test]
+    fn test_validate_dataset_depth_allows_the_whole_hierarchy() {
+        assert!(validate_dataset_depth("tank").is_ok());
+        assert!(validate_dataset_depth("tank/SFX").is_ok());
+        assert!(validate_dataset_depth("tank/2026").is_ok());
+        assert!(validate_dataset_depth("tank/2026/TCOTS").is_ok());
+        assert!(validate_dataset_depth("tank/2026/TCOTS/TCOTS_render").is_ok());
+    }
+
+    #[test]
+    fn test_validate_dataset_depth_rejects_a_dataset_inside_a_partition() {
+        let err = validate_dataset_depth("tank/2026/TCOTS/TCOTS_render/dailies")
+            .expect_err("a fourth level must be refused");
+        let message = err.to_string();
+
+        assert!(
+            message.contains("Partitions cannot contain nested datasets"),
+            "message should explain the rule, got: {message}"
+        );
+        assert!(
+            message.contains("group/project/partition"),
+            "message should name the hierarchy, got: {message}"
+        );
+        assert!(
+            message.contains("tank/2026/TCOTS/TCOTS_render/dailies"),
+            "message should name the offending path, got: {message}"
+        );
+
+        // And anything deeper still
+        assert!(validate_dataset_depth("tank/a/b/c/d/e").is_err());
+    }
+
+    #[test]
+    fn test_is_descendant_path() {
+        assert!(is_descendant_path("tank", "tank/2025"));
+        assert!(is_descendant_path("tank/2025", "tank/2025/PROJECT/MEDIA"));
+        assert!(!is_descendant_path("tank", "tank"));
+        assert!(!is_descendant_path("tank", "tankard/PROJECT"));
+        assert!(!is_descendant_path("tank/HEATED_RIVALRY", "tank/HEATED_RIVALRY_OLD"));
     }
 
     // ==================== Integration Tests (require ZFS) ====================

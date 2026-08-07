@@ -9,7 +9,7 @@ const Table = React.forwardRef<
   <div className="relative w-full overflow-auto">
     <table
       ref={ref}
-      className={cn("w-full caption-bottom text-sm", className)}
+      className={cn("w-full caption-bottom text-fs-sm", className)}
       {...props}
     />
   </div>
@@ -20,7 +20,13 @@ const TableHeader = React.forwardRef<
   HTMLTableSectionElement,
   React.HTMLAttributes<HTMLTableSectionElement>
 >(({ className, ...props }, ref) => (
-  <thead ref={ref} className={cn("[&_tr]:border-b", className)} {...props} />
+  // Sticky on the mantle plane, like pigeon's `.list-header`: the labels
+  // survive a scroll, and the header is opaque so rows do not show through it.
+  <thead
+    ref={ref}
+    className={cn("sticky top-0 z-[2] bg-mantle [&_tr]:border-b [&_tr]:border-surface0", className)}
+    {...props}
+  />
 ))
 TableHeader.displayName = "TableHeader"
 
@@ -43,7 +49,7 @@ const TableFooter = React.forwardRef<
   <tfoot
     ref={ref}
     className={cn(
-      "border-t bg-muted/50 font-medium [&>tr]:last:border-b-0",
+      "border-t border-surface0 bg-crust font-semibold [&>tr]:last:border-b-0",
       className
     )}
     {...props}
@@ -58,7 +64,10 @@ const TableRow = React.forwardRef<
   <tr
     ref={ref}
     className={cn(
-      "border-b transition-colors hover:bg-muted/50 data-[state=selected]:bg-muted",
+      // `.file-row`: a 2px transparent left edge every row carries (so nothing
+      // shifts when one is selected), a barely-there white hover wash, and a
+      // tinted accent fill plus an accent edge for the selected state.
+      "border-b border-surface0 border-l-2 border-l-transparent transition-colors duration-100 hover:bg-white/[0.025] data-[state=selected]:border-l-primary data-[state=selected]:bg-[color-mix(in_srgb,hsl(var(--primary))_9%,transparent)] data-[state=selected]:hover:bg-[color-mix(in_srgb,hsl(var(--primary))_13%,transparent)]",
       className
     )}
     {...props}
@@ -73,7 +82,8 @@ const TableHead = React.forwardRef<
   <th
     ref={ref}
     className={cn(
-      "h-12 px-4 text-left align-middle font-medium text-muted-foreground [&:has([role=checkbox])]:pr-0",
+      // `.hcell` — a structural micro-label, not a sentence.
+      "col-label px-sp-2 py-[7px] text-left align-middle [&:has([role=checkbox])]:pr-0",
       className
     )}
     {...props}
@@ -87,7 +97,7 @@ const TableCell = React.forwardRef<
 >(({ className, ...props }, ref) => (
   <td
     ref={ref}
-    className={cn("p-4 align-middle [&:has([role=checkbox])]:pr-0", className)}
+    className={cn("px-sp-2 py-1.5 align-middle text-fs-sm [&:has([role=checkbox])]:pr-0", className)}
     {...props}
   />
 ))

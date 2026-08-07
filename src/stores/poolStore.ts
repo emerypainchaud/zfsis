@@ -17,6 +17,10 @@ interface PoolState {
   triggerScrub: () => Promise<void>;
 }
 
+// Guards against concurrent health refreshes (see refreshHealth). Kept outside the
+// store because it is transient plumbing, not rendered state.
+let healthRefreshInFlight = false;
+
 export const usePoolStore = create<PoolState>((set, get) => ({
   pools: [],
   selectedPool: null,
@@ -53,11 +57,18 @@ export const usePoolStore = create<PoolState>((set, get) => ({
     const pool = get().selectedPool;
     if (!pool) return;
 
+    // Coalesce overlapping refreshes: a slow `zpool status` (common right after wake)
+    // must not stack up behind the poll interval and tray/visibility triggers.
+    if (healthRefreshInFlight) return;
+    healthRefreshInFlight = true;
+
     try {
       const health = await api.getPoolStatus(pool.name);
       set({ health, lastHealthCheck: new Date(), error: null });
     } catch (error) {
       set({ error: error instanceof Error ? error.message : 'Failed to get pool health' });
+    } finally {
+      healthRefreshInFlight = false;
     }
   },
 

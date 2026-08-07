@@ -25,6 +25,7 @@ import {
 } from 'lucide-react';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { usePoolStore } from '@/stores/poolStore';
+import { useToast } from '@/hooks/use-toast';
 import * as api from '@/lib/tauri';
 
 const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
@@ -42,6 +43,7 @@ export function SetupWizard() {
 
   const { updateSettings, completeFirstLaunch } = useSettingsStore();
   const { pools, loadPools, selectPool } = usePoolStore();
+  const { toast } = useToast();
 
   useEffect(() => {
     loadPools();
@@ -57,8 +59,15 @@ export function SetupWizard() {
     try {
       await api.storeCredentials(password);
       setPasswordValid(true);
+      // The password now lives in the Keychain - don't keep a copy in React state
+      setPassword('');
     } catch {
       setPasswordValid(false);
+      toast({
+        title: 'Password verification failed',
+        description: 'The password was rejected by sudo. Please try again.',
+        variant: 'destructive',
+      });
     } finally {
       setIsTestingPassword(false);
     }
@@ -93,6 +102,11 @@ export function SetupWizard() {
       await completeFirstLaunch();
     } catch (error) {
       console.error('Setup failed:', error);
+      toast({
+        title: 'Setup failed',
+        description: error instanceof Error ? error.message : 'An unexpected error occurred',
+        variant: 'destructive',
+      });
     } finally {
       setIsFinishing(false);
     }
@@ -122,7 +136,7 @@ export function SetupWizard() {
               <HardDrive className="h-8 w-8 text-primary-foreground" />
             </div>
           </div>
-          <h1 className="text-2xl font-bold mb-2">Avid ZFS Manager</h1>
+          <h1 className="text-2xl font-bold mb-2">ZFSIS</h1>
           <p className="text-muted-foreground">Let's set up your ZFS storage</p>
         </div>
 
@@ -164,7 +178,7 @@ export function SetupWizard() {
                           <HardDrive className="h-5 w-5" />
                           <span className="font-medium">{pool.name}</span>
                         </div>
-                        <Badge variant={pool.health === 'ONLINE' ? 'default' : 'destructive'}>
+                        <Badge variant={pool.health === 'ONLINE' ? 'success' : 'destructive'}>
                           {pool.health}
                         </Badge>
                       </div>
@@ -189,41 +203,44 @@ export function SetupWizard() {
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
-              <div>
-                <Label htmlFor="password">Sudo Password</Label>
-                <Input
-                  id="password"
-                  type="password"
-                  value={password}
-                  onChange={(e) => {
-                    setPassword(e.target.value);
-                    setPasswordValid(false);
-                  }}
-                  placeholder="Enter your password"
-                  className="mt-2"
-                />
-              </div>
-
+              {/* Once stored, the password is cleared from memory here, so the
+                  confirmation must not depend on the field still being filled */}
               {passwordValid ? (
                 <Alert>
                   <CheckCircle2 className="h-4 w-4 text-green-600" />
-                  <AlertDescription>Password verified and saved!</AlertDescription>
+                  <AlertDescription>
+                    Password verified and saved to your Keychain.
+                  </AlertDescription>
                 </Alert>
               ) : (
-                <Button
-                  onClick={handlePasswordTest}
-                  disabled={isTestingPassword || !password.trim()}
-                  className="w-full"
-                >
-                  {isTestingPassword ? (
-                    <>
-                      <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                      Verifying...
-                    </>
-                  ) : (
-                    'Verify Password'
-                  )}
-                </Button>
+                <>
+                  <div>
+                    <Label htmlFor="password">Sudo Password</Label>
+                    <Input
+                      id="password"
+                      type="password"
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder="Enter your password"
+                      className="mt-2"
+                    />
+                  </div>
+
+                  <Button
+                    onClick={handlePasswordTest}
+                    disabled={isTestingPassword || !password.trim()}
+                    className="w-full"
+                  >
+                    {isTestingPassword ? (
+                      <>
+                        <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                        Verifying...
+                      </>
+                    ) : (
+                      'Verify Password'
+                    )}
+                  </Button>
+                </>
               )}
             </CardContent>
           </Card>

@@ -60,7 +60,7 @@ fn validate_sudo_password(password: &str) -> bool {
     use std::io::Write;
     use std::process::Stdio;
 
-    let mut child = match Command::new("/usr/bin/sudo")
+    let mut child = match Command::new(crate::bins::SUDO_BIN)
         .args(["-S", "-v"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

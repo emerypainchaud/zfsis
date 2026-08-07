@@ -44,10 +44,21 @@ jobs:
       - name: Install dependencies
         run: bun install
 
+      - name: Run Rust tests
+        working-directory: src-tauri
+        run: cargo test
+
+      - name: Type-check and build frontend
+        run: bun run build
+
       - name: Build Tauri app
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # tauri.conf.json names the machine-local "ZFSIS Local Code Signing"
+          # identity, which does not exist on CI runners - force ad-hoc here.
+          # Replace with a real Developer ID (+ secrets) when distribution needs it.
+          APPLE_SIGNING_IDENTITY: '-'
         with:
           tagName: v${{ steps.version.outputs.VERSION }}
           releaseName: ZFSIS v${{ steps.version.outputs.VERSION }}
