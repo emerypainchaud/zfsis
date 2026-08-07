@@ -1,6 +1,6 @@
 [package]
 name = "zfsis"
-version = "0.0.1"
+version = "0.1.0"
 description = "ZFSIS - ZFS Storage Manager for Avid Media Composer"
 authors = ["epainchaud"]
 edition = "2021"
