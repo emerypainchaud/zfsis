@@ -7,7 +7,7 @@ use crate::jobs::{JobRecord, JobState};
 
 /// Schema version this build expects. [`Database::initialize`] runs every migration
 /// between the version recorded in `settings.schema_version` and this value.
-const CURRENT_SCHEMA_VERSION: i32 = 3;
+const CURRENT_SCHEMA_VERSION: i32 = 4;
 
 /// Settings key holding the schema version of the on-disk database.
 const KEY_SCHEMA_VERSION: &str = "schema_version";
@@ -104,6 +104,10 @@ impl Database {
 
         if version < 3 {
             Self::migrate_v3(&conn)?;
+        }
+
+        if version < 4 {
+            Self::migrate_v4(&conn)?;
         }
 
         if version < CURRENT_SCHEMA_VERSION {
@@ -275,6 +279,23 @@ impl Database {
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_file_jobs_created_at ON file_jobs (created_at)",
             [],
+        ).map_err(|e| AppError::Database(e.to_string()))?;
+
+        Ok(())
+    }
+
+    /// v4 - seed `export_pool_on_sleep` for databases that predate it.
+    ///
+    /// A settings row rather than a schema change, and a migration rather than an
+    /// addition to the v1 defaults, because v1 only ever runs on a database that
+    /// does not exist yet: every install already out there is at v3 and would
+    /// otherwise never see the key. `INSERT OR IGNORE` so an upgrade cannot
+    /// silently re-enable something the user turned off, in the unlikely event
+    /// they got here twice.
+    fn migrate_v4(conn: &Connection) -> Result<()> {
+        conn.execute(
+            "INSERT OR IGNORE INTO settings (key, value) VALUES (?1, ?2)",
+            [crate::power::KEY_EXPORT_ON_SLEEP, "true"],
         ).map_err(|e| AppError::Database(e.to_string()))?;
 
         Ok(())

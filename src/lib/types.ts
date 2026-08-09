@@ -150,6 +150,66 @@ export function datasetLocations(tree: DatasetNode | null | undefined): DatasetL
   return locations;
 }
 
+/**
+ * Is `path` strictly below `ancestor`? The trailing `/` is the whole point:
+ * without it `ZFSIS/HEATED_RIVALRY_OLD` reads as a child of
+ * `ZFSIS/HEATED_RIVALRY`. Mirrors `is_descendant_path` in `zfs.rs`.
+ */
+function isDescendantPath(ancestor: string, path: string): boolean {
+  return path.startsWith(`${ancestor}/`);
+}
+
+/**
+ * How many levels the deepest descendant sits below `node`. A leaf is 0, a
+ * project holding partitions is 1, a year group holding projects is 2.
+ *
+ * This is what a move has to budget for: the dataset lands where it is dropped,
+ * but its subtree lands one level deeper again for every rung it carries.
+ */
+export function subtreeHeight(node: DatasetNode): number {
+  const children = node.children ?? [];
+  if (children.length === 0) return 0;
+  return 1 + Math.max(...children.map(subtreeHeight));
+}
+
+/**
+ * Every parent a dataset may be re-parented INTO - {@link datasetLocations}
+ * minus the three destinations that are not moves:
+ *
+ * - **itself and its own subtree**, which would travel with it (`zfs rename`
+ *   refuses this; the picker should never offer it)
+ * - **the parent it is already in**, which is a no-op, not a move
+ * - **anywhere its deepest descendant would land past the floor**: a project
+ *   carrying partitions fits at depth 2, never at 3, even though a *childless*
+ *   dataset at depth 3 is perfectly legal
+ *
+ * The pool root stays on the list for a childless dataset, and deliberately so:
+ * a dataset sitting straight on the pool IS a global partition (see
+ * {@link deriveNodeRole}), so promoting a partition to a shared one is a move,
+ * not a special case.
+ *
+ * Pure, so the rule is tested once rather than re-derived by the dialog.
+ */
+export function moveTargets(
+  tree: DatasetNode | null | undefined,
+  node: DatasetNode
+): DatasetLocation[] {
+  if (!tree) return [];
+
+  const height = subtreeHeight(node);
+  const currentParent = node.fullPath.slice(0, node.fullPath.lastIndexOf('/'));
+
+  return datasetLocations(tree).filter(
+    (location) =>
+      location.path !== node.fullPath &&
+      !isDescendantPath(node.fullPath, location.path) &&
+      location.path !== currentParent &&
+      // The node itself lands at `depth + 1`; its deepest descendant, `height`
+      // rungs further down, is the one that has to clear the cap.
+      location.depth + 1 + height <= MAX_DATASET_DEPTH
+  );
+}
+
 /** Human label for a role, for dialog copy and section headings. */
 export function nodeRoleLabel(role: NodeRole): string {
   switch (role) {
@@ -308,6 +368,25 @@ export interface AppSettings {
   healthPollInterval: number; // seconds
   firstLaunchComplete: boolean;
   launchAtStartup: boolean;
+  /** Export the managed pool before the Mac sleeps, and re-import it on wake. */
+  exportPoolOnSleep: boolean;
+}
+
+/**
+ * Payload of the backend's `power-wake` event: what happened to the pool across
+ * the sleep the machine has just come back from.
+ *
+ * Emitted only when the sleep hook did something worth reporting - an export
+ * that has now been undone, or an export that could not happen at all. An
+ * uneventful sleep is silent.
+ */
+export interface PowerWakeEvent {
+  pool: string;
+  /** The pool is imported again and its saved mount state has been restored. */
+  reimported: boolean;
+  /** The pre-sleep export did not happen; the pool slept imported. */
+  exportFailed: boolean;
+  error: string | null;
 }
 
 export type HealthStatus = 'online' | 'degraded' | 'faulted' | 'offline' | 'unknown';

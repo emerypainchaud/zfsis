@@ -29,7 +29,7 @@ import { createListenerRegistry } from '@/lib/listener-registry';
 import { cn } from '@/lib/utils';
 import { Database, Loader2, KeyRound, PanelLeft, PanelLeftClose } from 'lucide-react';
 import logoImage from '@/assets/logo.png';
-import { getHealthStatus, type DatasetNode } from '@/lib/types';
+import { getHealthStatus, type DatasetNode, type PowerWakeEvent } from '@/lib/types';
 import { version as appVersion } from '../../../package.json';
 import * as api from '@/lib/tauri';
 
@@ -151,6 +151,45 @@ export function MainWindow() {
     });
   }, [selectedPoolName, scheduleTreeRefresh, toast]);
 
+  /**
+   * The backend exported the pool before the machine slept and has just finished
+   * dealing with the other side of that. The tree the window is still showing
+   * describes a pool that has been away, so it is refetched either way.
+   */
+  const handlePowerWake = useCallback(
+    (event: { payload: PowerWakeEvent }) => {
+      const { pool, reimported, exportFailed, error } = event.payload;
+
+      if (selectedPoolName) {
+        loadPools();
+        scheduleTreeRefresh(selectedPoolName);
+      }
+
+      if (exportFailed) {
+        toast({
+          title: 'Pool was not exported before sleep',
+          description: `${pool} stayed imported while the Mac slept. Check the pool's health - a drive that dropped during sleep can leave it degraded.`,
+          variant: 'destructive',
+        });
+        return;
+      }
+
+      if (reimported) {
+        toast({ title: 'Pool restored', description: `${pool} was re-imported after sleep.` });
+        return;
+      }
+
+      toast({
+        title: 'Pool not re-imported',
+        description: error
+          ? `${pool} did not come back after sleep: ${error}`
+          : `${pool} did not come back after sleep. Check that the drive is connected.`,
+        variant: 'destructive',
+      });
+    },
+    [selectedPoolName, loadPools, scheduleTreeRefresh, toast]
+  );
+
   const handleTriggerScrub = useCallback(() => {
     if (!selectedPoolName) return;
     api
@@ -193,6 +232,7 @@ export function MainWindow() {
         listen<string>('tray-mount-changed', handleMountChanged)
       );
       await register('trigger-scrub', () => listen('trigger-scrub', handleTriggerScrub));
+      await register('power-wake', () => listen<PowerWakeEvent>('power-wake', handlePowerWake));
       await register('file-job', registerJobListeners);
       await register('fs-changed', registerFsChangedListener);
     };
@@ -200,7 +240,7 @@ export function MainWindow() {
     setupListeners();
 
     return () => registry.dispose();
-  }, [handleMountChanged, handleTriggerScrub]);
+  }, [handleMountChanged, handleTriggerScrub, handlePowerWake]);
 
   // Jobs outlive this window: closing it to the tray does not stop a transfer, and
   // progress events only reach a window that exists. So the list is re-read on

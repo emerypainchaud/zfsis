@@ -621,6 +621,125 @@ pub async fn rename_dataset(dataset_path: String, new_name: String) -> Result<()
     Ok(())
 }
 
+/// The full path a re-parent lands on: `new_parent_path` plus the dataset's own
+/// leaf name.
+///
+/// Everything a move can get wrong *from the paths alone* is decided here, before
+/// the sudo prompt is spent: moving the pool itself, moving a dataset into the
+/// parent it is already in, moving it inside its own subtree (which `zfs rename`
+/// reports as "cannot rename: ... is a descendant"), and the 255-byte cap on the
+/// combined path. The subtree's own height is not knowable from a path, so the
+/// depth of the *descendants* is checked separately by the command - see
+/// [`subtree_height`] and [`validate_moved_subtree_depth`].
+fn moved_dataset_path(dataset_path: &str, new_parent_path: &str) -> Result<String> {
+    validate_dataset_path(dataset_path)?;
+    validate_dataset_path(new_parent_path)?;
+
+    let (current_parent, name) = dataset_path
+        .rsplit_once('/')
+        .ok_or_else(|| AppError::Io("A pool cannot be moved".to_string()))?;
+
+    if current_parent == new_parent_path {
+        return Err(AppError::Io(format!(
+            "'{name}' is already in {new_parent_path}"
+        )));
+    }
+
+    // Into itself, or anywhere below itself: the destination would move along with
+    // the thing being moved, so there is nowhere for it to land.
+    if new_parent_path == dataset_path || is_descendant_path(dataset_path, new_parent_path) {
+        return Err(AppError::Io(format!(
+            "'{name}' cannot be moved into itself or into one of its own datasets"
+        )));
+    }
+
+    let new_path = format!("{new_parent_path}/{name}");
+    validate_dataset_path(&new_path)?;
+    validate_dataset_depth(&new_path)?;
+
+    Ok(new_path)
+}
+
+/// How many levels the deepest descendant sits below `dataset_path`, read off
+/// `zfs list -H -o name -r <dataset_path>` output. A childless dataset is 0.
+///
+/// Split from the command so the depth arithmetic of a move is testable without a
+/// pool. Rows that are neither the dataset nor one of its descendants are ignored:
+/// a `-r` listing should only contain those, but a prefix sibling
+/// (`tank/HR_OLD` next to `tank/HR`) must never be counted as one.
+pub(crate) fn subtree_height(dataset_path: &str, list_output: &str) -> usize {
+    let base = dataset_depth(dataset_path);
+
+    list_output
+        .lines()
+        .map(str::trim)
+        .filter(|line| *line == dataset_path || is_descendant_path(dataset_path, line))
+        .map(|line| dataset_depth(line).saturating_sub(base))
+        .max()
+        .unwrap_or(0)
+}
+
+/// Reject a move whose *subtree* would not survive the hierarchy cap.
+///
+/// [`validate_dataset_depth`] only sees the dataset being moved; a project carrying
+/// two partitions lands one level deeper than itself, so a project moved under
+/// another project would put its partitions at depth 4 with the project itself
+/// still legally at 3.
+fn validate_moved_subtree_depth(new_path: &str, height: usize) -> Result<()> {
+    let deepest = dataset_depth(new_path) + height;
+    if deepest > MAX_DATASET_DEPTH {
+        return Err(AppError::Io(format!(
+            "Moving to '{new_path}' would put nested datasets {deepest} levels below the pool \
+             (limit {MAX_DATASET_DEPTH}) - the hierarchy is group/project/partition."
+        )));
+    }
+    Ok(())
+}
+
+/// Re-parent a dataset: same leaf name, new place in the hierarchy.
+///
+/// This is `rename_dataset`'s sibling - one `zfs rename`, which carries the whole
+/// subtree with it - so it keeps the same policy: unmounted only, and the caller
+/// follows up with `update_project_path` to cascade pins, icons, recents and saved
+/// mount state onto the new paths.
+#[tauri::command]
+pub async fn move_dataset(dataset_path: String, new_parent_path: String) -> Result<()> {
+    use crate::commands::keychain::get_password;
+
+    // Everything decidable from the two paths, before anything is spawned
+    let new_path = moved_dataset_path(&dataset_path, &new_parent_path)?;
+
+    // `zfs rename` would refuse this too, in its own words and after the sudo
+    // prompt. Pre-checking keeps the message ours ("that name is taken here")
+    // rather than a raw "cannot rename ... dataset already exists".
+    if dataset_exists(&new_path) {
+        return Err(AppError::Io(format!(
+            "{new_parent_path} already contains a dataset named '{}'",
+            new_path.rsplit('/').next().unwrap_or(&new_path)
+        )));
+    }
+
+    // The subtree moves as one, so the deepest descendant is what has to fit under
+    // the cap - and only ZFS knows how deep it goes.
+    let listing = run_zfs_command(&["list", "-H", "-o", "name", "-r", &dataset_path])?;
+    validate_moved_subtree_depth(&new_path, subtree_height(&dataset_path, &listing))?;
+
+    // Same policy as a rename: the mountpoint moves with the dataset, and macOS
+    // does not take kindly to a volume being pulled out from under an open file.
+    let mounted = run_zfs_command(&["get", "-H", "-o", "value", "mounted", &dataset_path])?;
+    if mounted.trim().eq_ignore_ascii_case("yes") {
+        return Err(AppError::Io(format!(
+            "{dataset_path} must be unmounted before it can be moved"
+        )));
+    }
+
+    let password = get_password()?;
+
+    run_sudo_command(&password, ZFS_BIN, &["rename", &dataset_path, &new_path])?;
+
+    Ok(())
+}
+
 #[tauri::command]
 pub fn get_dataset_info(dataset_path: String) -> Result<Dataset> {
     // Validate input
@@ -1200,6 +1319,143 @@ mod tests {
         // A pool root has no parent to rename inside of
         assert!(renamed_dataset_path("tank", "other").is_err());
         assert!(renamed_dataset_path("tank/PROJECT", "../escape").is_err());
+    }
+
+    // ==================== Re-parenting (Move) Tests ====================
+
+    #[test]
+    fn test_moved_dataset_path_reparents_keeping_the_leaf_name() {
+        // A project moved between two year groups
+        assert_eq!(
+            moved_dataset_path("tank/2025/TCOTS", "tank/2026").unwrap(),
+            "tank/2026/TCOTS"
+        );
+        // A partition promoted to a root-level global partition - legal: a
+        // dataset straight on the pool IS a global partition (see `deriveNodeRole`)
+        assert_eq!(
+            moved_dataset_path("tank/2026/TCOTS/SFX", "tank").unwrap(),
+            "tank/SFX"
+        );
+        // ...and a global partition demoted into a project
+        assert_eq!(
+            moved_dataset_path("tank/SFX", "tank/2026/TCOTS").unwrap(),
+            "tank/2026/TCOTS/SFX"
+        );
+    }
+
+    #[test]
+    fn test_moved_dataset_path_rejects_its_own_subtree() {
+        // Into itself
+        let err = moved_dataset_path("tank/2026/TCOTS", "tank/2026/TCOTS")
+            .expect_err("a dataset cannot be its own parent");
+        assert!(err.to_string().contains("itself"), "got: {err}");
+
+        // Into one of its own children
+        let err = moved_dataset_path("tank/2026", "tank/2026/TCOTS")
+            .expect_err("a dataset cannot be moved below itself");
+        assert!(err.to_string().contains("itself"), "got: {err}");
+
+        // ...and deeper still
+        assert!(moved_dataset_path("tank/2026", "tank/2026/TCOTS/TCOTS_media").is_err());
+
+        // A prefix sibling is NOT the subtree: this one is a legal move
+        assert_eq!(
+            moved_dataset_path("tank/HEATED_RIVALRY", "tank/HEATED_RIVALRY_OLD").unwrap(),
+            "tank/HEATED_RIVALRY_OLD/HEATED_RIVALRY"
+        );
+    }
+
+    #[test]
+    fn test_moved_dataset_path_rejects_the_parent_it_is_already_in() {
+        let err = moved_dataset_path("tank/2026/TCOTS", "tank/2026")
+            .expect_err("moving a dataset where it already is is not a move");
+        let message = err.to_string();
+        assert!(message.contains("already in"), "got: {message}");
+        assert!(message.contains("TCOTS"), "message should name it, got: {message}");
+
+        // The pool root has no parent to move out of
+        assert!(moved_dataset_path("tank", "tank/2026").is_err());
+    }
+
+    #[test]
+    fn test_moved_dataset_path_rejects_a_destination_past_the_floor() {
+        // The dataset itself would land at depth 4 - no subtree needed to see it
+        assert!(moved_dataset_path("tank/SFX", "tank/2026/TCOTS/TCOTS_media").is_err());
+    }
+
+    #[test]
+    fn test_moved_dataset_path_validates_the_combined_path() {
+        // Both halves are legal on their own; together they blow the 255-byte cap
+        let long_parent = format!("tank/{}", "a".repeat(240));
+        assert!(validate_dataset_path(&long_parent).is_ok());
+        let dataset = format!("tank/{}", "b".repeat(60));
+        assert!(validate_dataset_path(&dataset).is_ok());
+
+        let result = moved_dataset_path(&dataset, &long_parent);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("too long"));
+
+        // And an injection attempt in either half is refused
+        assert!(moved_dataset_path("tank/SFX", "tank/../etc").is_err());
+        assert!(moved_dataset_path("tank/SFX;rm -rf /", "tank/2026").is_err());
+    }
+
+    #[test]
+    fn test_subtree_height_reads_the_deepest_descendant() {
+        // `zfs list -H -o name -r tank/2026/TCOTS`
+        let listing = "\
+tank/2026/TCOTS
+tank/2026/TCOTS/TCOTS_media
+tank/2026/TCOTS/TCOTS_render
+";
+        assert_eq!(subtree_height("tank/2026/TCOTS", listing), 1);
+
+        // A childless dataset lists only itself
+        assert_eq!(subtree_height("tank/SFX", "tank/SFX\n"), 0);
+
+        // Two levels below
+        let deep = "\
+tank/2026
+tank/2026/TCOTS
+tank/2026/TCOTS/TCOTS_media
+";
+        assert_eq!(subtree_height("tank/2026", deep), 2);
+
+        // Blank lines and an empty listing are not a crash
+        assert_eq!(subtree_height("tank/SFX", "\n\n"), 0);
+        assert_eq!(subtree_height("tank/SFX", ""), 0);
+    }
+
+    #[test]
+    fn test_subtree_height_ignores_a_prefix_sibling() {
+        // `tank/HR_OLD` is not below `tank/HR` - counting it would invent a level
+        let listing = "\
+tank/HR
+tank/HR_OLD/deep/deeper
+";
+        assert_eq!(subtree_height("tank/HR", listing), 0);
+    }
+
+    #[test]
+    fn test_validate_moved_subtree_depth_keeps_the_descendants_legal() {
+        // A project with partitions (height 1) into a year group: partitions land
+        // at depth 3, which is the floor and therefore fine
+        assert!(validate_moved_subtree_depth("tank/2026/TCOTS", 1).is_ok());
+
+        // The same project under another project: it fits at 3, its partitions do not
+        let err = validate_moved_subtree_depth("tank/2026/OTHER/TCOTS", 1)
+            .expect_err("the subtree must survive the move, not just the dataset");
+        let message = err.to_string();
+        assert!(message.contains("nested datasets"), "got: {message}");
+        assert!(message.contains("group/project/partition"), "got: {message}");
+        assert!(message.contains("tank/2026/OTHER/TCOTS"), "got: {message}");
+
+        // A childless dataset only has to fit itself
+        assert!(validate_moved_subtree_depth("tank/2026/OTHER/SFX", 0).is_ok());
+
+        // A whole year group (height 2) is only ever legal straight on the pool
+        assert!(validate_moved_subtree_depth("tank/2026", 2).is_ok());
+        assert!(validate_moved_subtree_depth("tank/OTHER/2026", 2).is_err());
     }
 
     // ==================== Dataset Tree Tests ====================

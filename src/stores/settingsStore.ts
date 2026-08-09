@@ -22,6 +22,9 @@ const defaultSettings: AppSettings = {
   healthPollInterval: 60,
   firstLaunchComplete: false,
   launchAtStartup: false,
+  // Mirrors the backend default: a USB pool left imported across sleep can panic
+  // the kernel on wake, so the protection is on unless it is turned off.
+  exportPoolOnSleep: true,
 };
 
 export const useSettingsStore = create<SettingsState>((set, get) => ({

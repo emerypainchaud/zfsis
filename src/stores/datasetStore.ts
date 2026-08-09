@@ -45,6 +45,8 @@ interface DatasetState {
   createDataset: (parentPath: string, name: string) => Promise<DatasetNode>;
   deleteNode: (path: string) => Promise<void>;
   renameNode: (path: string, newName: string) => Promise<void>;
+  /** Re-parent a dataset, keeping its name. The subtree travels with it. */
+  moveNode: (path: string, newParentPath: string) => Promise<void>;
   mountNode: (path: string) => Promise<void>;
   unmountNode: (path: string) => Promise<void>;
 
@@ -253,6 +255,29 @@ export const useDatasetStore = create<DatasetState>((set, get) => ({
       refreshTray();
     } catch (error) {
       set({ error: error instanceof Error ? error.message : 'Failed to rename dataset' });
+      throw error;
+    }
+  },
+
+  moveNode: async (path, newParentPath) => {
+    set({ error: null });
+    try {
+      await api.moveDataset(path, newParentPath);
+
+      const name = path.slice(path.lastIndexOf('/') + 1);
+      const newPath = `${newParentPath}/${name}`;
+      // Same cascade a rename needs, and for the same reason: every descendant's
+      // path changed too, so pins, icons, recents and saved mount state have to
+      // be repointed before the tree is refetched under them.
+      await api.updateProjectPath(path, newPath);
+
+      const wasSelected = get().selectedPath === path;
+      set({ selectedPath: wasSelected ? newPath : get().selectedPath });
+
+      await get().loadTree(datasetPool(newPath));
+      refreshTray();
+    } catch (error) {
+      set({ error: error instanceof Error ? error.message : 'Failed to move dataset' });
       throw error;
     }
   },

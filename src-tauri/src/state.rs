@@ -17,6 +17,8 @@ pub struct AppSettings {
     pub health_poll_interval: u32, // seconds
     pub first_launch_complete: bool,
     pub launch_at_startup: bool,
+    /// Export the managed pool before the Mac sleeps - see `crate::power`.
+    pub export_pool_on_sleep: bool,
 }
 
 impl Default for AppSettings {
@@ -31,6 +33,10 @@ impl Default for AppSettings {
             health_poll_interval: 60,
             first_launch_complete: false,
             launch_at_startup: false,
+            // On by default, and for a blunter reason than the scrub schedule: a
+            // USB pool left imported across sleep can panic the kernel on wake.
+            // The default has to be the one that does not lose somebody's day.
+            export_pool_on_sleep: true,
         }
     }
 }
@@ -79,6 +85,12 @@ impl AppState {
             .map(|s| s == "true")
             .unwrap_or(false);
 
+        // Defaults to true, like the seeded value: a database that predates this
+        // setting belongs to a machine that has never had the protection.
+        let export_pool_on_sleep = self.db.get_setting(crate::power::KEY_EXPORT_ON_SLEEP)?
+            .map(|s| s == "true")
+            .unwrap_or(true);
+
         Ok(AppSettings {
             selected_pool,
             scrub_schedule_enabled,
@@ -87,6 +99,7 @@ impl AppState {
             health_poll_interval,
             first_launch_complete,
             launch_at_startup,
+            export_pool_on_sleep,
         })
     }
 
@@ -98,6 +111,7 @@ impl AppState {
         self.db.set_setting("health_poll_interval", &settings.health_poll_interval.to_string())?;
         self.db.set_setting("first_launch_complete", &settings.first_launch_complete.to_string())?;
         self.db.set_setting("launch_at_startup", &settings.launch_at_startup.to_string())?;
+        self.db.set_setting(crate::power::KEY_EXPORT_ON_SLEEP, &settings.export_pool_on_sleep.to_string())?;
         Ok(())
     }
 }
@@ -256,6 +270,17 @@ pub fn get_mount_states_for_pool(state: State<'_, AppState>, pool_name: String) 
 /// This imports the pool if needed and mounts/unmounts datasets according to saved state
 #[tauri::command]
 pub async fn restore_pool_state(state: State<'_, AppState>, pool_name: String) -> Result<RestoreResult> {
+    restore_pool_state_for(&state.db, &pool_name).await
+}
+
+/// The body of [`restore_pool_state`], reachable without a Tauri `State` handle.
+///
+/// The wake path in `crate::power` runs the same restore from a spawned task
+/// that has an `Arc<Database>` and no command invocation to borrow state from,
+/// and a pool coming back after sleep has to be brought up exactly the way a
+/// pool coming back after boot is - same pool root, same saved mount states,
+/// same hygiene pass. Two implementations of that would drift.
+pub async fn restore_pool_state_for(db: &Database, pool_name: &str) -> Result<RestoreResult> {
     use crate::commands::keychain::get_password;
 
     info!("Starting pool state restoration for: {pool_name}");
@@ -268,13 +293,13 @@ pub async fn restore_pool_state(state: State<'_, AppState>, pool_name: String) -
     };
 
     // Check if pool is already imported
-    let is_imported = zfs::is_pool_imported(pool_name.clone())?;
+    let is_imported = zfs::is_pool_imported(pool_name.to_string())?;
 
     if !is_imported {
         info!("Pool {pool_name} not imported, attempting import...");
 
         // Try to import the pool
-        match zfs::import_pool(pool_name.clone()).await {
+        match zfs::import_pool(pool_name.to_string()).await {
             Ok(()) => {
                 info!("Successfully imported pool: {pool_name}");
                 result.pool_imported = true;
@@ -291,7 +316,7 @@ pub async fn restore_pool_state(state: State<'_, AppState>, pool_name: String) -
     }
 
     // Get saved mount states
-    let mount_states = state.db.get_mount_states_for_pool(&pool_name)?;
+    let mount_states = db.get_mount_states_for_pool(pool_name)?;
 
     // No early return here: even with nothing to remount, the hygiene pass below
     // must still run (a freshly created pool has no saved states but needs
@@ -316,7 +341,7 @@ pub async fn restore_pool_state(state: State<'_, AppState>, pool_name: String) -
     // `/Volumes/<pool>` that the saved mounts below hang off - a project cannot be
     // mounted into a directory that is not there. `zfs mount` on an already-mounted
     // dataset is a no-op with a non-zero exit, so a failure here is only worth a log.
-    if let Err(e) = zfs::run_sudo_command(&password, zfs::ZFS_BIN, &["mount", &pool_name]) {
+    if let Err(e) = zfs::run_sudo_command(&password, zfs::ZFS_BIN, &["mount", pool_name]) {
         debug!("Pool root {pool_name} was not mounted by this pass: {e}");
     }
 
@@ -325,7 +350,7 @@ pub async fn restore_pool_state(state: State<'_, AppState>, pool_name: String) -
         // Check if dataset still exists
         if !zfs::dataset_exists(&dataset_path) {
             debug!("Dataset no longer exists, removing from state: {dataset_path}");
-            let _ = state.db.remove_mount_state(&dataset_path);
+            let _ = db.remove_mount_state(&dataset_path);
             result.datasets_skipped += 1;
             continue;
         }
@@ -356,7 +381,7 @@ pub async fn restore_pool_state(state: State<'_, AppState>, pool_name: String) -
     // One hygiene pass for the whole pool once the mount loop is done: a boot restore
     // brings up every dataset at once, and per-dataset passes would mean a burst of
     // sudo processes at the worst possible moment.
-    match crate::fsops::paths::MountTable::load_for(&pool_name, true) {
+    match crate::fsops::paths::MountTable::load_for(pool_name, true) {
         Ok(table) => crate::commands::hygiene::ensure_hygiene_best_effort(
             &password,
             &table.mounted_mountpoints(),

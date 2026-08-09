@@ -17,6 +17,7 @@ mod error;
 mod fsops;
 mod icons;
 mod jobs;
+mod power;
 mod state;
 
 use commands::{files, health, hygiene, keychain, scheduler, trash, zfs};
@@ -635,7 +636,7 @@ fn notify_mount_error<R: Runtime>(app: &tauri::AppHandle<R>, project: &str, mess
     }
 }
 
-fn refresh_tray_menu<R: Runtime>(app: &tauri::AppHandle<R>) {
+pub(crate) fn refresh_tray_menu<R: Runtime>(app: &tauri::AppHandle<R>) {
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         match create_tray_menu(app) {
             Ok(new_menu) => {
@@ -724,6 +725,14 @@ pub fn run() {
             // Start the in-app scrub scheduler (replaces the old scrub LaunchAgent)
             spawn_scrub_scheduler(app.state::<AppState>().db.clone());
 
+            // Watch for sleep/wake so a USB pool is exported before the enclosure
+            // can drop off the bus underneath an imported pool and panic the
+            // kernel on wake. Needs the managed state, so it goes after it.
+            power::spawn_power_watcher(
+                app.handle().clone(),
+                app.state::<AppState>().db.clone(),
+            );
+
             // Jobs that were running when the app stopped can never resume - mark them
             // failed and trim the 24h history before the UI asks for it
             files::reconcile_jobs_on_startup(&app.state::<AppState>().db);
@@ -749,6 +758,7 @@ pub fn run() {
             zfs::create_dataset,
             zfs::delete_dataset,
             zfs::rename_dataset,
+            zfs::move_dataset,
             zfs::get_dataset_info,
             zfs::mount_dataset,
             zfs::unmount_dataset,

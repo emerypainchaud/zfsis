@@ -8,7 +8,9 @@ import {
   datasetLocations,
   datasetPool,
   deriveNodeRole,
+  moveTargets,
   nodeRoleLabel,
+  subtreeHeight,
   type DatasetNode,
 } from '../types';
 
@@ -223,6 +225,120 @@ describe('datasetLocations', () => {
   it('survives a node whose children array is missing', () => {
     const malformed = { ...node('ZFSIS'), children: undefined } as unknown as DatasetNode;
     expect(datasetLocations(malformed).map((l) => l.path)).toEqual(['ZFSIS']);
+  });
+});
+
+describe('subtreeHeight', () => {
+  it('counts the levels below a node, not the nodes', () => {
+    expect(subtreeHeight(node('ZFSIS/SFX'))).toBe(0);
+    expect(subtreeHeight(node('ZFSIS/2026/TCOTS', [node('ZFSIS/2026/TCOTS/TCOTS_media')]))).toBe(1);
+    expect(
+      subtreeHeight(
+        node('ZFSIS/2026', [node('ZFSIS/2026/TCOTS', [node('ZFSIS/2026/TCOTS/TCOTS_media')])])
+      )
+    ).toBe(2);
+  });
+
+  it('takes the deepest branch, not the first', () => {
+    const lopsided = node('ZFSIS/2026', [
+      node('ZFSIS/2026/SOLO'),
+      node('ZFSIS/2026/TCOTS', [node('ZFSIS/2026/TCOTS/TCOTS_media')]),
+    ]);
+    expect(subtreeHeight(lopsided)).toBe(2);
+  });
+
+  it('survives a node whose children array is missing', () => {
+    const malformed = { ...node('ZFSIS/SFX'), children: undefined } as unknown as DatasetNode;
+    expect(subtreeHeight(malformed)).toBe(0);
+  });
+});
+
+describe('moveTargets', () => {
+  //  ZFSIS
+  //  ├── 2026
+  //  │   └── TCOTS
+  //  │       ├── TCOTS_media
+  //  │       └── TCOTS_render
+  //  ├── 2027
+  //  ├── SFX
+  //  └── TRANSFERT
+  const media = node('ZFSIS/2026/TCOTS/TCOTS_media');
+  const tcots = node('ZFSIS/2026/TCOTS', [media, node('ZFSIS/2026/TCOTS/TCOTS_render')]);
+  const y2026 = node('ZFSIS/2026', [tcots]);
+  const y2027 = node('ZFSIS/2027');
+  const sfx = node('ZFSIS/SFX');
+  const pool = node('ZFSIS', [y2026, y2027, sfx, node('ZFSIS/TRANSFERT')]);
+
+  it('offers the pool root to a partition, which is how it becomes a global one', () => {
+    // A partition is childless, so it fits at any depth - and landing straight
+    // on the pool root is exactly what makes it a shared global partition
+    const targets = moveTargets(pool, media).map((l) => l.path);
+    expect(targets).toContain('ZFSIS');
+    expect(deriveNodeRole(media, 1)).toBe('globalPartition');
+
+    expect(targets).toEqual([
+      'ZFSIS',
+      'ZFSIS/2026',
+      'ZFSIS/2027',
+      'ZFSIS/SFX',
+      'ZFSIS/TRANSFERT',
+    ]);
+  });
+
+  it('excludes the parent the dataset is already in', () => {
+    // `ZFSIS/2026/TCOTS` is where TCOTS_media already lives - going back there
+    // is a no-op, not a move
+    expect(moveTargets(pool, media).map((l) => l.path)).not.toContain('ZFSIS/2026/TCOTS');
+  });
+
+  it('excludes the dataset itself and everything under it', () => {
+    const targets = moveTargets(pool, tcots).map((l) => l.path);
+    expect(targets).not.toContain('ZFSIS/2026/TCOTS');
+    // Its own partitions are not locations at all, but be explicit about it
+    expect(targets.some((path) => path.startsWith('ZFSIS/2026/TCOTS/'))).toBe(false);
+    // ...and the parent it already has is gone too
+    expect(targets).not.toContain('ZFSIS/2026');
+    expect(targets).toEqual(['ZFSIS', 'ZFSIS/2027', 'ZFSIS/SFX', 'ZFSIS/TRANSFERT']);
+  });
+
+  it('refuses a destination where the subtree would fall past the floor', () => {
+    // A year group carries two levels below it, so it fits nowhere but the pool
+    // root - which is the parent it already has
+    expect(moveTargets(pool, y2026)).toEqual([]);
+
+    // The same group under a pool that has an empty sibling group is still
+    // refused: 2028 sits at depth 1, so 2026's partitions would land at 4
+    const twoGroups = node('ZFSIS', [y2026, node('ZFSIS/2028')]);
+    expect(moveTargets(twoGroups, y2026)).toEqual([]);
+  });
+
+  it('lets an empty group move like the container it is', () => {
+    // 2027 has no children yet, so it may go anywhere except the root it is on
+    expect(moveTargets(pool, y2027).map((l) => l.path)).toEqual([
+      'ZFSIS/2026',
+      'ZFSIS/2026/TCOTS',
+      'ZFSIS/SFX',
+      'ZFSIS/TRANSFERT',
+    ]);
+  });
+
+  it('does not treat a prefix sibling as part of the subtree', () => {
+    const hr = node('ZFSIS/HR');
+    const hrOld = node('ZFSIS/HR_OLD');
+    const withSiblings = node('ZFSIS', [hr, hrOld]);
+    // `ZFSIS/HR_OLD` is not below `ZFSIS/HR` - it is a perfectly good destination
+    expect(moveTargets(withSiblings, hr).map((l) => l.path)).toEqual(['ZFSIS/HR_OLD']);
+  });
+
+  it('reports the destination as mounted or not, straight from the tree', () => {
+    const unmountedYear = { ...node('ZFSIS/2028'), mounted: false };
+    const withUnmounted = node('ZFSIS', [unmountedYear, sfx]);
+    expect(moveTargets(withUnmounted, sfx).map((l) => l.mounted)).toEqual([false]);
+  });
+
+  it('handles no tree at all', () => {
+    expect(moveTargets(null, sfx)).toEqual([]);
+    expect(moveTargets(undefined, sfx)).toEqual([]);
   });
 });
 

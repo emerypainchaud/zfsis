@@ -76,6 +76,7 @@ export function SettingsPanel() {
   const uid = useId();
   const scrubLabelId = `${uid}-scrub`;
   const startupLabelId = `${uid}-startup`;
+  const sleepLabelId = `${uid}-sleep`;
   const passwordFieldId = `${uid}-password`;
 
   const { settings, updateSettings } = useSettingsStore();
@@ -209,6 +210,32 @@ export function SettingsPanel() {
         title: 'Failed to update startup setting',
         description: error instanceof Error ? error.message : 'An error occurred',
         variant: 'destructive'
+      });
+    }
+  };
+
+  const handleExportOnSleepChange = async (enabled: boolean) => {
+    try {
+      await updateSettings({ exportPoolOnSleep: enabled });
+      toast(
+        enabled
+          ? {
+              title: 'Export on sleep enabled',
+              description: 'The pool is exported before the Mac sleeps and re-imported on wake.',
+            }
+          : {
+              // Not phrased as a success: turning this off is the configuration
+              // that panicked the machine in the first place.
+              title: 'Export on sleep disabled',
+              description: 'The pool will stay imported through sleep. A USB drive that drops while asleep can panic the kernel on wake.',
+              variant: 'destructive',
+            }
+      );
+    } catch (error) {
+      toast({
+        title: 'Failed to update sleep setting',
+        description: error instanceof Error ? error.message : 'An error occurred',
+        variant: 'destructive',
       });
     }
   };
@@ -469,11 +496,11 @@ export function SettingsPanel() {
         </SettingRow>
       </SettingsCard>
 
-      {/* Launch at Startup */}
+      {/* Startup & Sleep */}
       <SettingsCard
         icon={Power}
-        title="Startup"
-        description="Whether ZFSIS is running before you go looking for it."
+        title="Startup & Sleep"
+        description="When ZFSIS runs, and what it does with the pool while the Mac is asleep."
       >
         <SettingRow
           label="Launch at login"
@@ -484,6 +511,18 @@ export function SettingsPanel() {
             checked={!!isLaunchAtStartup}
             onCheckedChange={handleLaunchAtStartupChange}
             aria-labelledby={startupLabelId}
+          />
+        </SettingRow>
+
+        <SettingRow
+          label="Export pool on sleep"
+          labelId={sleepLabelId}
+          hint="Prevents kernel panics when a USB drive drops during sleep. The pool re-imports automatically on wake."
+        >
+          <Switch
+            checked={settings?.exportPoolOnSleep ?? true}
+            onCheckedChange={handleExportOnSleepChange}
+            aria-labelledby={sleepLabelId}
           />
         </SettingRow>
       </SettingsCard>

@@ -9,6 +9,7 @@ import {
 import {
   ChevronRight,
   Copy,
+  FolderInput,
   ImagePlus,
   Pencil,
   Pin,
@@ -37,6 +38,13 @@ interface DatasetDetailHeaderProps {
   onMount: () => void;
   onUnmount: () => void;
   onRename: () => void;
+  onMove: () => void;
+  /**
+   * Is there anywhere left in the pool to put this? False for a dataset whose
+   * only other parents would be inside its own subtree, or too shallow to hold
+   * the datasets it carries - see `moveTargets`.
+   */
+  canMove: boolean;
   onReapplyPermissions: () => void;
   onTogglePin: () => void;
   onChangeIcon: () => void;
@@ -61,6 +69,8 @@ export function DatasetDetailHeader({
   onMount,
   onUnmount,
   onRename,
+  onMove,
+  canMove,
   onReapplyPermissions,
   onTogglePin,
   onChangeIcon,
@@ -160,6 +170,12 @@ export function DatasetDetailHeader({
                 <DropdownMenuItem onClick={onRename} disabled={node.mounted}>
                   <Pencil className="h-4 w-4 mr-2" aria-hidden="true" />
                   Rename
+                </DropdownMenuItem>
+                {/* Gated exactly like Rename - both are one `zfs rename`, and
+                    both need the dataset unmounted first. */}
+                <DropdownMenuItem onClick={onMove} disabled={node.mounted || !canMove}>
+                  <FolderInput className="h-4 w-4 mr-2" aria-hidden="true" />
+                  Move to…
                 </DropdownMenuItem>
                 <DropdownMenuItem onClick={onReapplyPermissions} disabled={!node.mounted}>
                   <Shield className="h-4 w-4 mr-2" aria-hidden="true" />

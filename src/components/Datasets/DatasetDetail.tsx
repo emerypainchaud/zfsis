@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useState } from 'react';
+import { Suspense, lazy, useCallback, useMemo, useState } from 'react';
 import { ConfirmDeleteDialog } from '@/components/ui/confirm-delete-dialog';
 import { ConfirmUnmountDialog } from '@/components/ui/confirm-unmount-dialog';
 import { FolderOpen } from 'lucide-react';
@@ -10,6 +10,7 @@ import {
   datasetDepth,
   deriveNodeRole,
   formatBytes,
+  moveTargets,
   type DatasetNode,
   type NodeRole,
 } from '@/lib/types';
@@ -17,6 +18,7 @@ import * as api from '@/lib/tauri';
 import { DatasetDetailHeader } from './DatasetDetailHeader';
 import { ChildDatasetCard } from './ChildDatasetCard';
 import { CreateDatasetDialog } from './CreateDatasetDialog';
+import { MoveDatasetDialog } from './MoveDatasetDialog';
 import { RenameDatasetDialog } from './RenameDatasetDialog';
 import { IconPickerDialog } from './IconPickerDialog';
 
@@ -44,6 +46,7 @@ const CHILD_SECTION: Record<NodeRole, string> = {
 
 export function DatasetDetail({ onBrowseFiles }: DatasetDetailProps) {
   const {
+    tree,
     getSelectedNode,
     selectNode,
     getIcon,
@@ -59,11 +62,15 @@ export function DatasetDetail({ onBrowseFiles }: DatasetDetailProps) {
   const [busy, setBusy] = useState<string | null>(null);
   const [createParent, setCreateParent] = useState<{ path: string } | null>(null);
   const [renameTarget, setRenameTarget] = useState<DatasetNode | null>(null);
+  const [moveTarget, setMoveTarget] = useState<DatasetNode | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<DatasetNode | null>(null);
   const [unmountTarget, setUnmountTarget] = useState<DatasetNode | null>(null);
   const [iconTarget, setIconTarget] = useState<DatasetNode | null>(null);
 
   const node = getSelectedNode();
+
+  // Before the early return below: hooks cannot hide behind a conditional.
+  const canMove = useMemo(() => (node ? moveTargets(tree, node).length > 0 : false), [tree, node]);
 
   const copyPath = useCallback(
     (path: string) => {
@@ -197,6 +204,8 @@ export function DatasetDetail({ onBrowseFiles }: DatasetDetailProps) {
         onMount={() => handleMount(node)}
         onUnmount={() => setUnmountTarget(node)}
         onRename={() => setRenameTarget(node)}
+        onMove={() => setMoveTarget(node)}
+        canMove={canMove}
         onReapplyPermissions={() => handleReapplyPermissions(node)}
         onTogglePin={handleTogglePin}
         onChangeIcon={() => setIconTarget(node)}
@@ -285,6 +294,14 @@ export function DatasetDetail({ onBrowseFiles }: DatasetDetailProps) {
           open
           onOpenChange={(open) => !open && setRenameTarget(null)}
           node={renameTarget}
+        />
+      )}
+
+      {moveTarget && (
+        <MoveDatasetDialog
+          open
+          onOpenChange={(open) => !open && setMoveTarget(null)}
+          node={moveTarget}
         />
       )}
 

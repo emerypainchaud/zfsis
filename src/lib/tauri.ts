@@ -241,7 +241,8 @@ function validateAppSettings(data: unknown): data is AppSettings {
     isNumber(data.scrubHour) &&
     isNumber(data.healthPollInterval) &&
     isBoolean(data.firstLaunchComplete) &&
-    isBoolean(data.launchAtStartup)
+    isBoolean(data.launchAtStartup) &&
+    isBoolean(data.exportPoolOnSleep)
   );
 }
 
@@ -309,6 +310,18 @@ export async function deleteDataset(datasetPath: string): Promise<void> {
 
 export async function renameDataset(datasetPath: string, newName: string): Promise<void> {
   await invoke('rename_dataset', { datasetPath, newName });
+}
+
+/**
+ * Re-parent a dataset, keeping its name. One `zfs rename`, so the whole subtree
+ * moves with it - and, like a rename, the caller must follow up with
+ * {@link updateProjectPath} to cascade pins, icons and mount state.
+ *
+ * @param datasetPath - The dataset to move
+ * @param newParentPath - Its new parent (the pool itself for a global partition)
+ */
+export async function moveDataset(datasetPath: string, newParentPath: string): Promise<void> {
+  await invoke('move_dataset', { datasetPath, newParentPath });
 }
 
 // Mount/Unmount Commands

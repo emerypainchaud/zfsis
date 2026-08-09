@@ -1,6 +1,7 @@
 import { useCallback, useMemo, useState } from 'react';
 import {
   ChevronRight,
+  FolderInput,
   FolderKanban,
   FolderOpen,
   HardDrive,
@@ -29,11 +30,13 @@ import {
   datasetDepth,
   deriveNodeRole,
   formatBytes,
+  moveTargets,
   type DatasetNode,
   type NodeRole,
 } from '@/lib/types';
 import { useToast } from '@/hooks/use-toast';
 import { CreateDatasetDialog } from './CreateDatasetDialog';
+import { MoveDatasetDialog } from './MoveDatasetDialog';
 import { RenameDatasetDialog } from './RenameDatasetDialog';
 import { IconPickerDialog } from './IconPickerDialog';
 
@@ -215,6 +218,7 @@ export function DatasetTree() {
   const [query, setQuery] = useState('');
   const [createTarget, setCreateTarget] = useState<{ parentPath: string } | null>(null);
   const [renameTarget, setRenameTarget] = useState<DatasetNode | null>(null);
+  const [moveTarget, setMoveTarget] = useState<DatasetNode | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<DatasetNode | null>(null);
   const [unmountTarget, setUnmountTarget] = useState<DatasetNode | null>(null);
   const [iconTarget, setIconTarget] = useState<DatasetNode | null>(null);
@@ -296,6 +300,11 @@ export function DatasetTree() {
     [isPinned, pinNode, unpinNode, toast]
   );
 
+  const hasMoveTargets = useCallback(
+    (node: DatasetNode) => moveTargets(tree, node).length > 0,
+    [tree]
+  );
+
   const menuItems = useCallback(
     (node: DatasetNode): ContextMenuItem[] => {
       const pinned = isPinned(node.fullPath);
@@ -347,6 +356,19 @@ export function DatasetTree() {
           onSelect: () => setRenameTarget(node),
         },
         {
+          id: 'move',
+          label: 'Move to…',
+          icon: FolderInput,
+          // Disabled-with-a-reason rather than hidden, like Rename: re-parenting
+          // is an action every dataset has, it is just gated on being unmounted -
+          // and on there being somewhere left to put it.
+          disabled: node.mounted || !hasMoveTargets(node),
+          disabledWhy: node.mounted
+            ? 'Unmount the dataset before moving it'
+            : 'There is nowhere else in this pool it can go',
+          onSelect: () => setMoveTarget(node),
+        },
+        {
           id: 'delete',
           label: 'Delete…',
           icon: Trash2,
@@ -355,7 +377,7 @@ export function DatasetTree() {
         },
       ];
     },
-    [isPinned, handleTogglePin, handleMount]
+    [isPinned, handleTogglePin, handleMount, hasMoveTargets]
   );
 
   if (isLoading && !tree) {
@@ -495,6 +517,14 @@ export function DatasetTree() {
           open
           onOpenChange={(open) => !open && setRenameTarget(null)}
           node={renameTarget}
+        />
+      )}
+
+      {moveTarget && (
+        <MoveDatasetDialog
+          open
+          onOpenChange={(open) => !open && setMoveTarget(null)}
+          node={moveTarget}
         />
       )}
 
